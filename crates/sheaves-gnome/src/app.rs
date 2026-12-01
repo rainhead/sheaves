@@ -25,6 +25,9 @@ use crate::window::{self, Action, Window};
 
 pub const APP_ID: &str = "com.rainhead.Sheaves";
 
+/// The notification that stands for the absence prompt while it is open.
+const ABSENCE_NOTIFICATION: &str = "absence";
+
 /// Carries the core's state reports, which arrive on its threads, to the main
 /// thread.
 struct Observer(async_channel::Sender<TrackerSnapshot>);
@@ -186,6 +189,15 @@ fn start(app: &adw::Application) -> Rc<Shell> {
         prompt: RefCell::new(Prompt::Idle),
     });
     shell.show_look();
+
+    // The notification's click. GNOME sends its activation token with it, which
+    // GTK keeps for the next window presented, so the prompt comes forward.
+    let show_absence = gio::SimpleAction::new("show-absence", None);
+    {
+        let shell = shell.clone();
+        show_absence.connect_activate(move |_, _| shell.show_prompt());
+    }
+    app.add_action(&show_absence);
 
     glib::spawn_future_local({
         let shell = shell.clone();
@@ -359,8 +371,34 @@ impl Shell {
                 move |outcome| shell.answered(asked, entry.clone(), outcome),
             );
             *self.prompt.borrow_mut() = Prompt::Asking(absence, dialog);
+            self.notify_about_absence(&wording);
             return;
         }
+    }
+
+    /// Says in a notification that the prompt is waiting. The prompt opens on
+    /// its own, with nothing the user did to open it, so it has no activation
+    /// token and GNOME leaves it behind whatever has focus. A notification is
+    /// always shown, stays in the list until it is dealt with, and brings the
+    /// prompt forward when clicked.
+    fn notify_about_absence(&self, wording: &Wording) {
+        let notification = gio::Notification::new(&wording.heading);
+        notification.set_body(Some(&wording.body));
+        notification.set_priority(gio::NotificationPriority::High);
+        notification.set_default_action("app.show-absence");
+        self.app
+            .send_notification(Some(ABSENCE_NOTIFICATION), &notification);
+    }
+
+    /// Brings the open prompt forward, or the window if the prompt has gone.
+    fn show_prompt(&self) {
+        let window = match &*self.prompt.borrow() {
+            Prompt::Asking(_, dialog) => dialog.root().and_downcast::<gtk::Window>(),
+            _ => None,
+        };
+        window
+            .unwrap_or_else(|| self.window.window.clone().upcast())
+            .present();
     }
 
     fn answered(
@@ -369,6 +407,7 @@ impl Shell {
         entry: sheaves_core::tracked_entry::TrackedEntry,
         outcome: Outcome,
     ) {
+        self.app.withdraw_notification(ABSENCE_NOTIFICATION);
         match outcome {
             Outcome::Dismissed => {
                 *self.prompt.borrow_mut() = Prompt::Idle;
