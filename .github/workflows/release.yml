@@ -106,9 +106,18 @@ jobs:
 
           The signature also changes with every build, so macOS treats each release as a
           different app and asks again for Keychain access to the Harvest token.
+          NOTES
+          # Unquoted, for the tag: so no backticks, which the shell would run.
+          cat >> "$notes" <<NOTES
 
           To check that a download was built by this repository's release workflow at
-          this tag: `gh attestation verify <file> --repo rainhead/sheaves`.
+          this tag:
+
+          ~~~sh
+          gh attestation verify <file> --repo rainhead/sheaves \\
+            --signer-workflow rainhead/sheaves/.github/workflows/release.yml \\
+            --source-ref refs/tags/$TAG
+          ~~~
           NOTES
           gh release create "$TAG" "$ZIP" \
             --title "$TAG" \
