@@ -86,17 +86,15 @@ jobs:
           # steps lead and the commit log follows. Gatekeeper blocks this build
           # outright — it is signed ad-hoc, which is not a distribution identity
           # — so saying how to get past it is not optional.
-          gh release create "$TAG" "$ZIP" \
-            --title "$TAG" \
-            --generate-notes \
-            --notes "$(cat <<'NOTES'
+          # The notes go through a file, not `--notes "$(cat <<'NOTES' …)"`: the
+          # runner's /bin/bash is 3.2, which reads an apostrophe in a heredoc
+          # inside $(…) as an opening quote and fails (v0.2.1's first run).
+          notes="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes" <<'NOTES'
           **GNOME (Ubuntu 26.04):** download the `.deb` below and install it with
           `sudo apt install ./sheaves_*_amd64.deb`. Then open Sheaves from the app grid.
 
           **Mac:** download the zip below, unpack it, and move `Sheaves.app` to `/Applications`.
-
-          To check that a download was built by this repository's release workflow at
-          this tag: `gh attestation verify <file> --repo rainhead/sheaves`.
 
           macOS will refuse to open it: this build is signed ad-hoc rather than with a
           Developer ID, which needs a paid Apple Developer Program membership. Clear the
@@ -108,8 +106,14 @@ jobs:
 
           The signature also changes with every build, so macOS treats each release as a
           different app and asks again for Keychain access to the Harvest token.
+
+          To check that a download was built by this repository's release workflow at
+          this tag: `gh attestation verify <file> --repo rainhead/sheaves`.
           NOTES
-          )"
+          gh release create "$TAG" "$ZIP" \
+            --title "$TAG" \
+            --generate-notes \
+            --notes-file "$notes"
 
   # The GNOME app's package, added to the release the Mac job just made, so one
   # tag publishes both. Same runner and version of Ubuntu as the GNOME tests.
@@ -132,7 +136,7 @@ jobs:
         run: rustup toolchain install --no-self-update
 
       - name: Install cargo-deb
-        uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-deb@3.8.0
 
