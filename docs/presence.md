@@ -135,6 +135,10 @@ no microphone, read every half minute and again on unlock and on waking
 ([`presence.rs`](../crates/sheaves-gnome/src/presence.rs)). The rules above apply
 unchanged, since the core makes them.
 
+The prompt opens on unlock, which GNOME does not count as asking for a window, so
+it opens behind whatever has focus. A notification goes with it, and clicking that
+brings the prompt to the front. Answering the prompt withdraws the notification.
+
 ## Whose timer it can speak for
 
 An absence only speaks for a timer that was already running while somebody was here.
