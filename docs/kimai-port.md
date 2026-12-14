@@ -221,6 +221,26 @@ upgrade and restore it. Passwords go in a git-ignored `.env`.
 - Turn rounding off (start and end both 0) before phase 2 imports anything.
   Leave overlapping entries allowed and locked periods off.
 
+**Running since 2026-12-14,** at `https://hostess.tail5d2e45.ts.net:8447`.
+[`deploy/kimai/README.md`](../deploy/kimai/README.md) covers how it runs and how
+to upgrade it. Decisions made on the way:
+
+- The plugin and the settings are built into an image of our own, from Kimai's
+  pinned by tag and digest, so an upgrade is a change to one file. Kimai's
+  `/opt/kimai/var` is a Docker volume, and `kimai up` renews it on every start,
+  so a rebuilt plugin is never hidden behind the last container's copy.
+- The settings are in `config/packages/local.yaml`, which Kimai loads after its
+  own, rather than in the database, so they are in the repo.
+- The database is in a Docker volume, backed up as a dump. Only Kimai's
+  `var/data` (invoices it writes, its app secret) is a folder in `~/kimai`, and
+  Kimai runs as Peter's user so that he owns it.
+- The plugin also registers `harvest_id`, for phase 2.
+- The invoice template, "One line per task", groups by task (Kimai's `activity`
+  calculator) and is due on receipt, as the Harvest invoices were.
+- A dump restores: `kimai check-dump` loaded one into a throwaway MySQL. The
+  nightly dump waits for lines Peter adds to `hostess-backup`, which runs as
+  root.
+
 ### Phase 2: import the history (Hostess, two days)
 
 Import from the phase 0 archive, not from Harvest itself, so the import can be

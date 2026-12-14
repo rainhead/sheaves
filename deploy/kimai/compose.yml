@@ -1,0 +1,50 @@
+# Sheaves' Kimai server. Run it through ./kimai, which supplies the passwords and
+# where the data lives; see this folder's README.
+name: kimai
+
+services:
+  db:
+    image: mysql:8.4.13@sha256:32e5836cf9530d670b55a27114f647c7d6bca27efacb87b47f83b41e7362c378
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: kimai
+      MYSQL_USER: kimai
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?}
+    # A Docker volume, not a folder in KIMAI_HOME: copying live MySQL files gives
+    # an inconsistent backup. Back up a dump instead (./kimai dump).
+    volumes:
+      - mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 5s
+      retries: 30
+
+  app:
+    build: .
+    image: sheaves-kimai:2.75.0
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    # Only this machine can connect; the tailnet reaches it through
+    # `tailscale serve`.
+    ports:
+      - "127.0.0.1:${KIMAI_PORT:?}:8001"
+    environment:
+      DATABASE_URL: "mysql://kimai:${MYSQL_PASSWORD:?}@db/kimai?charset=utf8mb4&serverVersion=8.4.13"
+      ADMINMAIL: admin@hostess.local
+      ADMINPASS: ${ADMIN_PASSWORD:?}
+      # Host names are separated with "|", not commas.
+      TRUSTED_HOSTS: "${KIMAI_HOST:?}|localhost|127.0.0.1"
+      # `tailscale serve` reaches the container through Docker's bridge.
+      TRUSTED_PROXIES: "127.0.0.1,172.16.0.0/12,192.168.0.0/16"
+      # Kimai runs as the owner of KIMAI_HOME, so its files there belong to them.
+      USER_ID: ${KIMAI_UID:?}
+      GROUP_ID: ${KIMAI_GID:?}
+    volumes:
+      # Invoices Kimai has written, uploaded templates, and the app secret.
+      - ${KIMAI_HOME:?}/data:/opt/kimai/var/data
+
+volumes:
+  mysql:

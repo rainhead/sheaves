@@ -1,0 +1,83 @@
+# Sheaves' Kimai server
+
+Sheaves keeps its time in [Kimai](https://www.kimai.org/), run in Docker on Hostess
+and reached only over the tailnet, at `https://hostess.tail5d2e45.ts.net:8447`.
+[`docs/kimai-port.md`](../../docs/kimai-port.md) explains why, and what each
+setting here is for.
+
+## What is where
+
+- **This folder** holds everything that makes the server: the [image](Dockerfile),
+  which is Kimai's own with our [plugin](plugins/SheavesBundle) and
+  [settings](local.yaml) built in; the [Compose file](compose.yml); and
+  [`kimai`](kimai), the script that runs it.
+- **`~/kimai`** holds what is particular to this machine: `.env`, with the
+  passwords `kimai setup` generated, and `data/`, where Kimai keeps the invoices
+  it writes and its app secret. It belongs to Peter, and Kimai runs as his user so
+  that it stays that way.
+- **The database** is in the Docker volume `kimai_mysql`. Copying live MySQL files
+  gives an inconsistent backup, so the nightly backup takes a dump instead.
+
+## Running it
+
+```sh
+deploy/kimai/kimai setup     # once: makes ~/kimai and its .env
+deploy/kimai/kimai up        # builds the image and starts Kimai, or restarts it after a change
+deploy/kimai/kimai console   # Kimai's bin/console, e.g. `kimai:user:password admin`
+deploy/kimai/kimai logs app  # anything else goes to `docker compose`
+```
+
+`kimai up` builds from the checkout as it is, so run it from `main`.
+
+The tailnet reaches it through `tailscale serve --bg --https=8447
+http://127.0.0.1:8010`, which outlives restarts. Never use `tailscale funnel`.
+
+## Users
+
+- **`admin`** manages clients, settings and invoices. Kimai lets only its admin
+  roles change time that has been invoiced.
+- **`peter`** is the ordinary user that tracks time, and the one Sheaves signs in
+  as, so Kimai refuses Sheaves any change to invoiced time.
+
+Both were made with random passwords. Set your own with
+`deploy/kimai/kimai console kimai:user:password <user>`, in a terminal of your own.
+API tokens are made in each user's profile in the web UI. The setup and the import
+use an admin token kept in `~/.config/kimai/curlrc`.
+
+## Settings that must not change
+
+Set in [`local.yaml`](local.yaml), and don't override them under System > Settings:
+
+- **Rounding stays off.** Kimai's default rounds each entry to the minute, which
+  adds time every time Sheaves resumes a timer.
+- **Overlapping entries stay allowed.** Editing a total in Sheaves can make one.
+
+Invoice numbers continue from Harvest's last one: under System > Settings >
+Invoices, the number format is `{c+N}`, where N is Harvest's last invoice number.
+That is set at the switch, once December's invoices have gone out from Harvest.
+
+## Backups
+
+`hostess-backup` takes a dump of the database each night, before restic runs,
+and backs up `~/kimai`. To make a dump yourself, and to check that one restores:
+
+```sh
+(umask 077; deploy/kimai/kimai dump > kimai.sql)
+deploy/kimai/kimai check-dump kimai.sql   # loads it into a throwaway MySQL and counts rows
+```
+
+A dump holds the API tokens in plain text, so keep it private.
+
+## Upgrading
+
+1. Pick a release from [Kimai's releases](https://github.com/kimai/kimai/releases)
+   and read its notes for anything about plugins or the API.
+2. Change the tag and the digest in the [Dockerfile](Dockerfile) together
+   (`docker pull kimai/kimai2:<version>`, then
+   `docker image inspect --format '{{index .RepoDigests 0}}'`), and the image name
+   in [`compose.yml`](compose.yml). Raise `require` in the plugin's
+   [`composer.json`](plugins/SheavesBundle/composer.json) if the release needs it.
+3. Make a dump, then `kimai up`. Kimai migrates its database as it starts.
+4. Check that the plugin still loads:
+   `deploy/kimai/kimai console debug:event-dispatcher 'App\Event\TimesheetMetaDefinitionEvent'`
+   lists `MetaFieldSubscriber`.

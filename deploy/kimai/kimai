@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Runs Sheaves' Kimai server. See this folder's README.
+#
+#   kimai setup            make KIMAI_HOME and its .env, with new passwords
+#   kimai up               build the image and start Kimai, or restart it after a change
+#   kimai console ARGS     run Kimai's bin/console
+#   kimai dump             write a database dump to standard output
+#   kimai check-dump FILE  load a dump into a throwaway MySQL and count what it holds
+#   kimai ARGS             anything else goes to `docker compose`
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+export KIMAI_HOME=${KIMAI_HOME:-$HOME/kimai}
+export KIMAI_UID=$(id -u) KIMAI_GID=$(id -g)
+ENV_FILE=$KIMAI_HOME/.env
+
+compose() {
+  docker compose --project-directory "$HERE" -f "$HERE/compose.yml" --env-file "$ENV_FILE" "$@"
+}
+
+case "${1:-}" in
+  setup)
+    install -d -m 700 "$KIMAI_HOME"
+    install -d -m 700 "$KIMAI_HOME/data"
+    if [ -e "$ENV_FILE" ]; then
+      echo "$ENV_FILE already exists; left as it is."
+    else
+      # Written without echoing: the passwords never reach the terminal.
+      ( umask 077
+        {
+          echo "KIMAI_PORT=8010"
+          echo "KIMAI_HOST=hostess.tail5d2e45.ts.net"
+          echo "MYSQL_PASSWORD=$(openssl rand -hex 24)"
+          echo "MYSQL_ROOT_PASSWORD=$(openssl rand -hex 24)"
+          echo "ADMIN_PASSWORD=$(openssl rand -hex 24)"
+        } > "$ENV_FILE" )
+      echo "Wrote $ENV_FILE."
+    fi
+    ;;
+  up)
+    # Fresh anonymous volumes, so a rebuilt image's plugin and cache are used
+    # rather than the previous container's copy of /opt/kimai/var.
+    compose up -d --build --renew-anon-volumes
+    ;;
+  console)
+    shift
+    compose exec app /opt/kimai/bin/console "$@"
+    ;;
+  dump)
+    compose exec -T db sh -c \
+      'MYSQL_PWD="$MYSQL_PASSWORD" exec mysqldump --single-transaction --no-tablespaces -u"$MYSQL_USER" "$MYSQL_DATABASE"'
+    ;;
+  check-dump)
+    dump=${2:?usage: kimai check-dump FILE}
+    name=kimai-check-$$
+    docker run -d --rm --name "$name" -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -e MYSQL_DATABASE=kimai \
+      "$(sed -n 's/^ *image: \(mysql:.*\)/\1/p' "$HERE/compose.yml")" >/dev/null
+    trap 'docker stop "$name" >/dev/null' EXIT
+    until docker exec "$name" mysql -h127.0.0.1 -uroot -e 'SELECT 1' kimai >/dev/null 2>&1; do sleep 2; done
+    docker exec -i "$name" mysql -uroot kimai < "$dump"
+    docker exec "$name" mysql -uroot kimai -e \
+      'SELECT (SELECT COUNT(*) FROM kimai2_users) AS users,
+              (SELECT COUNT(*) FROM kimai2_invoice_templates) AS templates,
+              (SELECT COUNT(*) FROM kimai2_customers) AS customers,
+              (SELECT COUNT(*) FROM kimai2_projects) AS projects,
+              (SELECT COUNT(*) FROM kimai2_activities) AS activities,
+              (SELECT COUNT(*) FROM kimai2_timesheet) AS timesheets,
+              (SELECT COUNT(*) FROM kimai2_invoices) AS invoices'
+    ;;
+  "")
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+  *)
+    compose "$@"
+    ;;
+esac
