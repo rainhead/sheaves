@@ -37,14 +37,27 @@ services:
       ADMINPASS: ${ADMIN_PASSWORD:?}
       # Host names are separated with "|", not commas.
       TRUSTED_HOSTS: "${KIMAI_HOST:?}|localhost|127.0.0.1"
-      # `tailscale serve` reaches the container through Docker's bridge.
-      TRUSTED_PROXIES: "127.0.0.1,172.16.0.0/12,192.168.0.0/16"
+      # `tailscale serve` reaches the container through this project's network,
+      # so its gateway is the only proxy trusted.
+      TRUSTED_PROXIES: "172.30.47.1"
       # Kimai runs as the owner of KIMAI_HOME, so its files there belong to them.
       USER_ID: ${KIMAI_UID:?}
       GROUP_ID: ${KIMAI_GID:?}
+    # The rest of /opt/kimai/var is a fresh volume on every `kimai up`, so
+    # whatever Kimai keeps there must be in KIMAI_HOME.
     volumes:
-      # Invoices Kimai has written, uploaded templates, and the app secret.
+      # Invoices Kimai has written, and its app secret.
       - ${KIMAI_HOME:?}/data:/opt/kimai/var/data
+      # Uploaded invoice and export templates.
+      - ${KIMAI_HOME:?}/invoices:/opt/kimai/var/invoices
+      - ${KIMAI_HOME:?}/export:/opt/kimai/var/export
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.47.0/24
+          gateway: 172.30.47.1
 
 volumes:
   mysql:

@@ -207,7 +207,7 @@ upgrade and restore it. Passwords go in a git-ignored `.env`.
   before each nightly `hostess-backup` run, and add the dump's folder to the
   backup. Restore the dump into a scratch database once to prove it works.
 - Bind Kimai to localhost and reach it over the tailnet with
-  `tailscale serve --bg --https=8443 http://127.0.0.1:8001`, never
+  `tailscale serve --bg --https=<port> http://127.0.0.1:<port>`, never
   `tailscale funnel`. Kimai likely won't run under a path prefix, hence a port
   of its own. Set `TRUSTED_HOSTS` to the tailnet name, separated with `|`.
 - Write the plugin properly (`SheavesBundle`, registering `sheaves_presence`,
@@ -238,8 +238,15 @@ to upgrade it. Decisions made on the way:
 - The invoice template, "One line per task", groups by task (Kimai's `activity`
   calculator) and is due on receipt, as the Harvest invoices were.
 - A dump restores: `kimai check-dump` loaded one into a throwaway MySQL. The
-  nightly dump waits for lines Peter adds to `hostess-backup`, which runs as
-  root.
+  nightly dump is taken by `hostess-backup`, whose source is in
+  `~/dev/workbench` (`hostess/backup/hostess-backup`); a run that can't take it
+  fails, so the morning check reports it.
+- Tailnet port 8447 and local port 8010, the next free ones on 2026-12-14.
+- Review fixes, the same day: Kimai keeps uploaded invoice and export templates
+  in `var/invoices` and `var/export`, which `kimai up` would have wiped, so both
+  are folders in `~/kimai` too. Kimai's network has a fixed address range, so
+  that only its gateway is trusted as a proxy. `kimai down -v`, which would
+  delete the database, is refused.
 
 ### Phase 2: import the history (Hostess, two days)
 
@@ -288,6 +295,32 @@ a run with nothing new writes no timesheets. Found on the way:
 - Harvest's rates were one per project ($125 for Beeline, $150 for Beam Reach's
   projects), so each Kimai project carries that rate. The import stops on a
   project billed by task or by person, which Peter doesn't have.
+
+Changed after a Fable review of the code, the same day:
+
+- **Once Kimai has issued an invoice, the import refuses to run** (unless told
+  to), and it never marks time invoiced in Kimai as uninvoiced. Without this, a
+  run after the switch would have put back Harvest's view of time invoiced in
+  Kimai since, and it could have been billed twice.
+- **An incomplete archive stops the import before it writes anything.** The
+  archive script now fails when an endpoint it needs can't be read, returns
+  fewer records than Harvest said it holds, or an invoice's PDF, messages or
+  payments are missing, and it refuses a folder that isn't empty. The import
+  checks the archive's count against Harvest's, and stops rather than delete more
+  than five timesheets unless told to. Before, a refused endpoint gave an empty
+  archive, the import deleted everything, and both totals came to zero, so the
+  check passed.
+- **The totals check counts only imported timesheets,** so time tracked in Kimai
+  doesn't make it fail.
+- **Clients, projects and tasks are matched by their Harvest id,** kept in
+  Kimai's `number` field, so a rename in Harvest doesn't make a second record.
+- **The import checks that the admin's time zone is the user's,** since times
+  are sent as wall-clock times.
+- **Kimai can't show time billed without time entries.** Invoice 14 (July 2026,
+  $5,697) has two lines typed in by hand, 2.5 and 5.5 hours of Acartia
+  maintenance for April and May, with no entries behind them. Kimai has the
+  entries only, so it shows $1,200 less invoiced than was billed. The archive's
+  `totals.json` now lists such invoices.
 
 ### Phase 3: settle the design (either machine; Fable review)
 

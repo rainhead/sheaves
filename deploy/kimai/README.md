@@ -12,9 +12,11 @@ setting here is for.
   [settings](local.yaml) built in; the [Compose file](compose.yml); and
   [`kimai`](kimai), the script that runs it.
 - **`~/kimai`** holds what is particular to this machine: `.env`, with the
-  passwords `kimai setup` generated, and `data/`, where Kimai keeps the invoices
-  it writes and its app secret. It belongs to Peter, and Kimai runs as his user so
-  that it stays that way.
+  passwords `kimai setup` generated; `data/`, where Kimai keeps the invoices it
+  writes and its app secret; and `invoices/` and `export/`, where it keeps
+  uploaded templates. The rest of Kimai's `var` folder is replaced on every
+  `kimai up`. `~/kimai` belongs to Peter, and Kimai runs as his user so that it
+  stays that way.
 - **The database** is in the Docker volume `kimai_mysql`. Copying live MySQL files
   gives an inconsistent backup, so the nightly backup takes a dump instead.
 

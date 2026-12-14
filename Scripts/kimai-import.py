@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 """Bring Sheaves' Kimai server up to date with an archive of Harvest.
 
-Reads an archive made by Scripts/harvest-archive.py, never Harvest itself, so it
-can run after the Harvest account has ended. Each run makes Kimai match the
+Reads an archive made by Scripts/harvest-archive.py, never Harvest itself, so a
+run doesn't depend on the Harvest account. Each run makes Kimai match the
 archive: it creates what is missing, updates what changed in Harvest (including
-whether time has been invoiced), and deletes timesheets whose Harvest entry was
-deleted. Timesheets made in Kimai itself are left alone. Then it compares Kimai's
+time invoiced since), and deletes timesheets whose Harvest entry was deleted. Timesheets made in Kimai itself are left alone. Then it compares Kimai's
 totals with the archive's. See docs/kimai-port.md, phase 2.
 
 Harvest clients become Kimai customers, projects become projects, and tasks become
-global activities; they are matched by name. Each time entry becomes one timesheet,
+global activities. Each time entry becomes one timesheet,
 matched by the `harvest_id` custom field that Sheaves' Kimai plugin registers.
+Clients, projects and tasks keep their Harvest id in Kimai's `number` field.
 Harvest kept only hours, so a day's entries are laid end to end from 09:00 in the
 order they were made. Archived clients, projects and tasks are hidden in Kimai, so
 each run shows them while it writes and hides them again when it is done.
 
 Calls Kimai as the admin, with the token in ~/.config/kimai/curlrc, which it never
 prints.
+
+It stops before writing anything when the archive looks incomplete, when it would
+delete more than a few timesheets, or once Kimai has issued an invoice: after the
+switch, Kimai holds the truth. It never marks time invoiced in Kimai as uninvoiced.
 
 Usage: Scripts/kimai-import.py [--dry-run] [--user peter] <archive folder>
 """
@@ -110,14 +114,27 @@ def patch_differences(current, wanted):
     return {key: value for key, value in wanted.items() if current.get(key) != value}
 
 
+def find(existing, harvest_id, name_key):
+    """The Kimai record for a Harvest one: by the Harvest id kept in its number,
+    or else by name, for a record made before numbers were kept."""
+    for record in existing:
+        if record.get("number") == str(harvest_id):
+            return record
+    for record in existing:
+        if name_key(record):
+            return record
+    return None
+
+
 def sync_activities(kimai, tasks, to_hide):
-    existing = {a["name"]: a for a in kimai.call("GET", "/activities?globals=1&visible=3")}
+    existing = kimai.call("GET", "/activities?globals=1&visible=3")
     ids = {}
     for task in tasks:
-        wanted = {"visible": True, "billable": task["billable_by_default"]}
-        found = existing.get(task["name"])
+        wanted = {"name": task["name"], "number": str(task["id"]), "visible": True,
+                  "billable": task["billable_by_default"]}
+        found = find(existing, task["id"], lambda a: a["name"] == task["name"])
         if found is None:
-            ids[task["id"]] = kimai.call("POST", "/activities", {"name": task["name"], **wanted})["id"]
+            ids[task["id"]] = kimai.call("POST", "/activities", wanted)["id"]
         else:
             changes = patch_differences(found, wanted)
             if changes:
@@ -129,15 +146,16 @@ def sync_activities(kimai, tasks, to_hide):
 
 
 def sync_customers(kimai, clients, to_hide):
-    existing = {c["name"]: c for c in kimai.call("GET", "/customers?visible=3")}
+    existing = kimai.call("GET", "/customers?visible=3")
     ids = {}
     for client in clients:
-        wanted = {"visible": True, "currency": client["currency"]}
-        found = existing.get(client["name"])
+        wanted = {"name": client["name"], "number": str(client["id"]), "visible": True,
+                  "currency": client["currency"]}
+        found = find(existing, client["id"], lambda c: c["name"] == client["name"])
         if found is None:
             # Harvest keeps an address as one text; Kimai's API wants it in lines.
             # Peter's clients have none, so it isn't copied.
-            body = {"name": client["name"], "billable": True, **CUSTOMER_DEFAULTS, **wanted}
+            body = {"billable": True, **CUSTOMER_DEFAULTS, **wanted}
             ids[client["id"]] = kimai.call("POST", "/customers", body)["id"]
         else:
             changes = patch_differences(found, wanted)
@@ -167,17 +185,18 @@ def project_budget(project):
 
 
 def sync_projects(kimai, projects, customer_ids, to_hide):
-    existing = {(ident(p["customer"]), p["name"]): p for p in kimai.call("GET", "/projects?visible=3")}
+    existing = kimai.call("GET", "/projects?visible=3")
     ids = {}
     for project in projects:
         if project["bill_by"] not in ("Project", "none"):
             sys.exit(f"Project {project['name']} bills by {project['bill_by']}; only one rate per project is handled")
         customer = customer_ids[project["client"]["id"]]
-        wanted = {"visible": True, "billable": project["is_billable"],
-                  "globalActivities": True, **project_budget(project)}
-        found = existing.get((customer, project["name"]))
+        wanted = {"name": project["name"], "number": str(project["id"]), "visible": True,
+                  "billable": project["is_billable"], "globalActivities": True, **project_budget(project)}
+        found = find(existing, project["id"],
+                     lambda p: ident(p["customer"]) == customer and p["name"] == project["name"])
         if found is None:
-            project_id = kimai.call("POST", "/projects", {"name": project["name"], "customer": customer, **wanted})["id"]
+            project_id = kimai.call("POST", "/projects", {"customer": customer, **wanted})["id"]
         else:
             project_id = found["id"]
             current = kimai.call("GET", f"/projects/{project_id}")
@@ -225,7 +244,7 @@ def harvest_id_of(timesheet):
     return None
 
 
-def sync_timesheets(kimai, entries, user_id, project_ids, task_ids):
+def sync_timesheets(kimai, entries, user_id, project_ids, task_ids, max_deletions):
     existing = kimai.all_pages(f"/timesheets?user={user_id}&full=true")
     by_harvest_id, unclaimed = {}, []
     for timesheet in existing:
@@ -234,10 +253,16 @@ def sync_timesheets(kimai, entries, user_id, project_ids, task_ids):
             unclaimed.append(timesheet)
         else:
             by_harvest_id[harvest_id] = timesheet
+    archived_ids = {entry["id"] for entry in entries}
+    # Decided before anything is written: an archive missing entries must not
+    # delete their timesheets.
+    to_delete = [t for harvest_id, t in by_harvest_id.items() if harvest_id not in archived_ids]
+    if len(to_delete) > max_deletions:
+        sys.exit(f"{len(to_delete)} imported timesheets are no longer in the archive. If Harvest "
+                 f"really lost them, run again with --max-deletions {len(to_delete)}.")
     times = laid_out(entries)
-    archived_ids = set()
+    kept_invoiced = []
     for entry in entries:
-        archived_ids.add(entry["id"])
         begin, end = times[entry["id"]]
         wanted = {
             "project": project_ids[entry["project"]["id"]],
@@ -276,31 +301,41 @@ def sync_timesheets(kimai, entries, user_id, project_ids, task_ids):
             if abs(found.get("rate", 0) - hours * wanted["hourlyRate"]) < 0.005:
                 current["hourlyRate"] = wanted["hourlyRate"]
         changes = patch_differences(current, wanted)
+        # Time invoiced in Kimai stays invoiced, whatever Harvest says, so that
+        # an import never offers billed time to be billed again.
+        if changes.get("exported") is False:
+            del changes["exported"]
+            kept_invoiced.append(entry["id"])
         if changes:
             kimai.call("PATCH", f"/timesheets/{found['id']}", changes)
-    for harvest_id, timesheet in by_harvest_id.items():
-        if harvest_id not in archived_ids:
-            kimai.call("DELETE", f"/timesheets/{timesheet['id']}")
+    for timesheet in to_delete:
+        kimai.call("DELETE", f"/timesheets/{timesheet['id']}")
+    for harvest_id in kept_invoiced:
+        print(f"  Harvest entry {harvest_id} isn't invoiced in Harvest but is in Kimai; left invoiced")
 
 
 def adopt(unclaimed, wanted):
-    """A timesheet this script created but didn't get to label, if a run was cut short."""
+    """A timesheet this script created but didn't get to label, if a run was cut short.
+    Everything it sent must match, so that time tracked in Kimai isn't taken for it."""
     for timesheet in unclaimed:
         if (wall_time(timesheet["begin"]) == wanted["begin"] and wall_time(timesheet["end"]) == wanted["end"]
                 and ident(timesheet["project"]) == wanted["project"]
-                and ident(timesheet["activity"]) == wanted["activity"]):
+                and ident(timesheet["activity"]) == wanted["activity"]
+                and (timesheet.get("description") or None) == wanted["description"]):
             unclaimed.remove(timesheet)
             return timesheet
     return None
 
 
 def kimai_totals(kimai, user_id):
-    """The same figures as the archive's totals.json, counted from Kimai."""
+    """The same figures as the archive's totals.json, counted from Kimai's imported
+    timesheets. Time tracked in Kimai itself isn't in the archive, so it is left out."""
     customers = {c["id"]: c["name"] for c in kimai.call("GET", "/customers?visible=3")}
     project_customer = {p["id"]: ident(p["customer"]) for p in kimai.call("GET", "/projects?visible=3")}
     by_month = defaultdict(lambda: {"hours": 0.0, "billable_hours": 0.0, "amount": 0.0})
     uninvoiced = defaultdict(lambda: {"hours": 0.0, "amount": 0.0})
-    timesheets = kimai.all_pages(f"/timesheets?user={user_id}")
+    timesheets = [t for t in kimai.all_pages(f"/timesheets?user={user_id}&full=true")
+                  if harvest_id_of(t) is not None]
     for timesheet in timesheets:
         client = customers[project_customer[ident(timesheet["project"])]]
         row = by_month[f"{client}\t{wall_time(timesheet['begin'])[:7]}"]
@@ -337,23 +372,52 @@ def compare(expected, actual):
     return not problems
 
 
+def check_archive(archive, entries, expected):
+    """Stops on an archive that holds fewer entries than Harvest said it had."""
+    for page in sorted(glob.glob(str(archive / "time_entries" / "page-*.json"))):
+        total = json.loads(Path(page).read_text()).get("total_entries")
+        if total is not None and total != len(entries):
+            sys.exit(f"{page} says Harvest held {total} entries, but the archive has {len(entries)}")
+    if len(entries) != expected["entries"]:
+        sys.exit(f"totals.json counts {expected['entries']} entries, but the archive has {len(entries)}")
+    if not entries:
+        sys.exit("The archive has no time entries")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("archive", type=Path)
     parser.add_argument("--user", default="peter", help="the Kimai user the time belongs to")
     parser.add_argument("--dry-run", action="store_true", help="say what would change, and change nothing")
+    parser.add_argument("--max-deletions", type=int, default=5, metavar="N",
+                        help="stop rather than delete more than N imported timesheets (default 5)")
+    parser.add_argument("--after-kimai-invoicing", action="store_true",
+                        help="run even though Kimai has issued invoices")
     args = parser.parse_args()
 
+    expected = json.loads((args.archive / "totals.json").read_text())
     entries = archived(args.archive, "time_entries", "time_entries")
+    check_archive(args.archive, entries, expected)
     running = [e["id"] for e in entries if e["is_running"]]
     if running:
         sys.exit(f"Harvest entries {running} were running when archived; stop them and archive again")
 
     kimai = Kimai(read_token(), args.dry_run)
-    users = {u["username"]: u["id"] for u in kimai.call("GET", "/users?visible=3")}
+    users = {u["username"]: u for u in kimai.call("GET", "/users?visible=3")}
     if args.user not in users:
         sys.exit(f"No Kimai user named {args.user}")
-    user_id = users[args.user]
+    user_id = users[args.user]["id"]
+    # Times are sent and read as wall-clock times in the zone of whoever calls,
+    # and an entry's day comes from its start in its owner's zone.
+    admin_zone = kimai.call("GET", "/users/me")["timezone"]
+    if admin_zone != users[args.user]["timezone"]:
+        sys.exit(f"The admin's time zone ({admin_zone}) isn't {args.user}'s "
+                 f"({users[args.user]['timezone']}); entries would land on the wrong days")
+    # After the switch, time is invoiced in Kimai and edited there. An import
+    # then would put back Harvest's view of it.
+    if kimai.call("GET", "/invoices") and not args.after_kimai_invoicing:
+        sys.exit("Kimai has issued invoices, so the switch is over and Kimai holds the truth. "
+                 "Pass --after-kimai-invoicing only if you mean to overwrite it from Harvest.")
 
     # Kimai refuses time for a hidden customer, project or activity, so each is
     # visible while the timesheets are written, and what Harvest had archived is
@@ -366,7 +430,7 @@ def main():
         if args.dry_run and None in [*task_ids.values(), *customer_ids.values(), *project_ids.values()]:
             print("Dry run: Kimai lacks customers, projects or activities, so timesheets weren't compared.")
         else:
-            sync_timesheets(kimai, entries, user_id, project_ids, task_ids)
+            sync_timesheets(kimai, entries, user_id, project_ids, task_ids, args.max_deletions)
     finally:
         for path in to_hide:
             kimai.call("PATCH", path, {"visible": False})
@@ -378,7 +442,6 @@ def main():
     if args.dry_run:
         return
 
-    expected = json.loads((args.archive / "totals.json").read_text())
     if compare(expected, kimai_totals(kimai, user_id)):
         print("Kimai's totals match the archive's.")
     else:

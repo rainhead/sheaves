@@ -7,8 +7,14 @@ crates/sheaves-gnome/src/keyring.rs), holds them in memory, and never prints the
 
 Each page of each endpoint is saved exactly as Harvest returned it, under
 <archive>/<endpoint>/page-NNNN.json. Each invoice's PDF is saved too, and
-totals.json records what an import into Kimai has to reproduce. See
-docs/kimai-port.md, phase 0.
+totals.json records what an import into Kimai has to reproduce, and which
+invoices bill more or less than their time entries. See docs/kimai-port.md,
+phase 0.
+
+Exits with an error, after saving what it could, when anything the import or the
+record of billing needs is missing: an endpoint it can't read, an endpoint that
+returned fewer records than it said it holds, or an invoice's PDF, messages or
+payments. Archive into a new, empty folder each time.
 
 Usage: Scripts/harvest-archive.py <archive folder>
 """
@@ -49,6 +55,9 @@ PAGED = {
     "expenses": "expenses",
     "expense_categories": "expense_categories",
 }
+# Endpoints the import into Kimai, or the record of what was billed, can't do
+# without. The archive fails if any of them can't be read.
+REQUIRED = {"clients", "projects", "tasks", "task_assignments", "time_entries", "invoices"}
 # Pages of records that belong to each invoice.
 PER_INVOICE = {"messages": "invoice_messages", "payments": "invoice_payments"}
 
@@ -99,20 +108,30 @@ def save(path, body):
     path.write_bytes(body)
 
 
+class Incomplete(Exception):
+    """An endpoint returned fewer records than it said it holds."""
+
+
 def fetch_pages(harvest, folder, url, key):
-    """Saves every page, following Harvest's next links. Returns all the records."""
+    """Saves every page, following Harvest's next links. Returns all the records,
+    or None when the token may not read the endpoint at all."""
     records = []
     number = 1
+    expected = None
     while url:
         body = harvest.get(url)
         if body is None:
-            print(f"  {folder.name}: not readable with this token, skipped")
+            if number > 1:
+                raise Incomplete(f"{folder}: page {number} could not be read")
             return None
         save(folder / f"page-{number:04}.json", body)
         page = json.loads(body)
         records.extend(page[key])
+        expected = page.get("total_entries", expected)
         url = page.get("links", {}).get("next")
         number += 1
+    if expected is not None and len(records) != expected:
+        raise Incomplete(f"{folder}: {len(records)} records, but Harvest said {expected}")
     return records
 
 
@@ -142,10 +161,29 @@ def totals(entries):
     }
 
 
+def invoices_unlike_their_time(invoices, entries):
+    """Invoices whose amount isn't the time entries billed on them, such as one with
+    a line typed in by hand. Kimai knows only the entries, so this is what it
+    won't show as invoiced."""
+    billed = defaultdict(float)
+    for entry in entries:
+        if entry.get("invoice"):
+            billed[entry["invoice"]["id"]] += entry["hours"] * (entry.get("billable_rate") or 0)
+    return [
+        {"number": invoice["number"], "issued": invoice["issue_date"], "amount": invoice["amount"],
+         "time_entries": round(billed[invoice["id"]], 2)}
+        for invoice in invoices
+        if abs(invoice["amount"] - billed[invoice["id"]]) > 0.005
+    ]
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     archive = Path(sys.argv[1])
+    # Pages left from an earlier run would be read as part of this one.
+    if archive.exists() and any(archive.iterdir()):
+        sys.exit(f"{archive} isn't empty; archive into a new folder")
     archive.mkdir(parents=True, exist_ok=True)
     archive.chmod(0o700)
     harvest = Harvest(*read_login())
@@ -160,33 +198,53 @@ def main():
     for endpoint, key in PAGED.items():
         per_page = 2000 if endpoint == "time_entries" else 100
         found = fetch_pages(harvest, archive / endpoint, f"{API}{endpoint}?per_page={per_page}", key)
-        if found is not None:
-            records[endpoint] = found
-            print(f"  {endpoint}: {len(found)}")
+        if found is None:
+            if endpoint in REQUIRED:
+                sys.exit(f"Harvest refused {endpoint}, which the archive can't do without")
+            print(f"  {endpoint}: not readable with this token, skipped")
+            continue
+        records[endpoint] = found
+        print(f"  {endpoint}: {len(found)}")
 
     company = json.loads((archive / "company.json").read_bytes())
+    failures = []
     pdfs = 0
-    for invoice in records.get("invoices", []):
+    for invoice in records["invoices"]:
         folder = archive / "invoices-detail" / str(invoice["id"])
         for endpoint, key in PER_INVOICE.items():
-            fetch_pages(harvest, folder / endpoint, f"{API}invoices/{invoice['id']}/{endpoint}", key)
+            url = f"{API}invoices/{invoice['id']}/{endpoint}"
+            if fetch_pages(harvest, folder / endpoint, url, key) is None:
+                failures.append(f"invoice {invoice['number']}: its {endpoint} could not be read")
         # The client's view of an invoice is public at this address, so it needs no token.
         pdf_url = f"{company['base_uri']}/client/invoices/{invoice['client_key']}.pdf"
         request = urllib.request.Request(pdf_url, headers={"User-Agent": USER_AGENT})
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
                 body = response.read()
-            if body.startswith(b"%PDF"):
-                save(archive / "invoice-pdfs" / f"{invoice['number']}.pdf".replace("/", "-"), body)
-                pdfs += 1
-        except urllib.error.HTTPError:
-            pass
-    print(f"  invoice PDFs: {pdfs} of {len(records.get('invoices', []))}")
+        except urllib.error.HTTPError as error:
+            failures.append(f"invoice {invoice['number']}: its PDF failed with {error.code}")
+            continue
+        if not body.startswith(b"%PDF"):
+            failures.append(f"invoice {invoice['number']}: its PDF address returned something else")
+            continue
+        save(archive / "invoice-pdfs" / f"{invoice['number']}.pdf".replace("/", "-"), body)
+        pdfs += 1
+    print(f"  invoice PDFs: {pdfs} of {len(records['invoices'])}")
 
-    summary = totals(records.get("time_entries", []))
+    summary = totals(records["time_entries"])
+    summary["invoices_unlike_their_time"] = invoices_unlike_their_time(records["invoices"], records["time_entries"])
     (archive / "totals.json").write_text(json.dumps(summary, indent=2) + "\n")
+    for invoice in summary["invoices_unlike_their_time"]:
+        print(f"  invoice {invoice['number']} is for {invoice['amount']}, "
+              f"but its time entries come to {invoice['time_entries']}")
     print(f"Saved to {archive}; totals in totals.json")
+    if failures:
+        print("Incomplete:", *failures, sep="\n  ")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Incomplete as error:
+        sys.exit(f"Incomplete: {error}")

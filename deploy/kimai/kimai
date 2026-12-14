@@ -21,7 +21,7 @@ compose() {
 case "${1:-}" in
   setup)
     install -d -m 700 "$KIMAI_HOME"
-    install -d -m 700 "$KIMAI_HOME/data"
+    for folder in data invoices export; do install -d -m 700 "$KIMAI_HOME/$folder"; done
     if [ -e "$ENV_FILE" ]; then
       echo "$ENV_FILE already exists; left as it is."
     else
@@ -66,6 +66,16 @@ case "${1:-}" in
               (SELECT COUNT(*) FROM kimai2_activities) AS activities,
               (SELECT COUNT(*) FROM kimai2_timesheet) AS timesheets,
               (SELECT COUNT(*) FROM kimai2_invoices) AS invoices'
+    ;;
+  down|rm)
+    for arg in "$@"; do
+      case "$arg" in
+        -v|--volumes|--volumes=*|-[!-]*v*)
+          echo "Refused: $arg would delete Kimai's database. Remove the volume by hand if you mean it." >&2
+          exit 1 ;;
+      esac
+    done
+    compose "$@"
     ;;
   "")
     sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
