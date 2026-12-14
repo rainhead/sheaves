@@ -271,6 +271,24 @@ run again after the subscription ends and tested against a scratch Kimai.
 The import is right when Kimai's totals match the ones phase 0 recorded: hours
 and amount per client per month, and time not yet invoiced.
 
+**Done on 2026-12-14.** [`Scripts/kimai-import.py`](../Scripts/kimai-import.py)
+imported all 428 entries, and Kimai's totals matched the archive's for every
+client and month. Kimai's own list of uninvoiced time matched Harvest's: 13 entries,
+35.62 hours, $5,318. A run against an altered copy of the archive (one entry newly
+invoiced, one edited, one deleted, one added) made exactly those four changes, and
+a run with nothing new writes no timesheets. Found on the way:
+
+- Kimai won't attach time to a hidden project, customer or activity, and
+  Orcasound is archived in Harvest. Each run shows what Harvest had archived
+  while it writes, and hides it again afterwards, even if writing fails.
+- Kimai's list of timesheets leaves out each entry's hourly rate, so the import
+  compares the amount instead.
+- The API takes a customer's address in separate lines. None of Peter's clients
+  has one in Harvest, so none is copied.
+- Harvest's rates were one per project ($125 for Beeline, $150 for Beam Reach's
+  projects), so each Kimai project carries that rate. The import stops on a
+  project billed by task or by person, which Peter doesn't have.
+
 ### Phase 3: settle the design (either machine; Fable review)
 
 Write down, in this file, how each of Sheaves' changes maps onto Kimai's API.

@@ -59,7 +59,11 @@ That is set at the switch, once December's invoices have gone out from Harvest.
 ## Backups
 
 `hostess-backup` takes a dump of the database each night, before restic runs,
-and backs up `~/kimai`. To make a dump yourself, and to check that one restores:
+and backs up `~/kimai`. If the dump fails, or `kimai-db-1` isn't running, the rest
+of the backup still runs, but the run fails so that the morning check reports it.
+That script lives in `~/dev/workbench` (`hostess/backup/hostess-backup`) and names
+the container, so renaming the Compose project or its services means changing it
+too. To make a dump yourself, and to check that one restores:
 
 ```sh
 (umask 077; deploy/kimai/kimai dump > kimai.sql)
