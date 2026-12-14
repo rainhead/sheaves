@@ -56,7 +56,20 @@ case "${1:-}" in
     docker run -d --rm --name "$name" -e MYSQL_ALLOW_EMPTY_PASSWORD=yes -e MYSQL_DATABASE=kimai \
       "$(sed -n 's/^ *image: \(mysql:.*\)/\1/p' "$HERE/compose.yml")" >/dev/null
     trap 'docker stop "$name" >/dev/null' EXIT
-    until docker exec "$name" mysql -h127.0.0.1 -uroot -e 'SELECT 1' kimai >/dev/null 2>&1; do sleep 2; done
+    # Over TCP: MySQL's first-start server listens only on its socket.
+    deadline=$((SECONDS + 180))
+    until docker exec "$name" mysql -h127.0.0.1 -uroot -e 'SELECT 1' kimai >/dev/null 2>&1; do
+      if [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" != true ]; then
+        echo "The throwaway MySQL stopped before it was ready." >&2
+        exit 1
+      fi
+      if [ "$SECONDS" -ge "$deadline" ]; then
+        echo "The throwaway MySQL wasn't ready after three minutes:" >&2
+        docker logs --tail 20 "$name" >&2
+        exit 1
+      fi
+      sleep 2
+    done
     docker exec -i "$name" mysql -uroot kimai < "$dump"
     docker exec "$name" mysql -uroot kimai -e \
       'SELECT (SELECT COUNT(*) FROM kimai2_users) AS users,

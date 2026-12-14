@@ -4,14 +4,14 @@
 Reads an archive made by Scripts/harvest-archive.py, never Harvest itself, so a
 run doesn't depend on the Harvest account. Each run makes Kimai match the
 archive: it creates what is missing, updates what changed in Harvest (including
-time invoiced since), and deletes timesheets whose Harvest entry was deleted. Timesheets made in Kimai itself are left alone. Then it compares Kimai's
-totals with the archive's. See docs/kimai-port.md, phase 2.
+time invoiced since), and deletes timesheets whose Harvest entry was deleted.
+Timesheets made in Kimai itself are left alone. Then it compares Kimai's totals
+with the archive's. See docs/kimai-port.md, phase 2.
 
 Harvest clients become Kimai customers, projects become projects, and tasks become
-global activities. Each time entry becomes one timesheet,
-matched by the `harvest_id` custom field that Sheaves' Kimai plugin registers.
-Clients, projects and tasks keep their Harvest id in Kimai's `number` field.
-Harvest kept only hours, so a day's entries are laid end to end from 09:00 in the
+global activities; each keeps its Harvest id in Kimai's `number` field. Each time
+entry becomes one timesheet, tagged "harvest" and matched by the `harvest_id`
+custom field that Sheaves' Kimai plugin registers. Harvest kept only hours, so a day's entries are laid end to end from 09:00 in the
 order they were made. Archived clients, projects and tasks are hidden in Kimai, so
 each run shows them while it writes and hides them again when it is done.
 
@@ -39,6 +39,10 @@ from pathlib import Path
 KIMAI = "http://127.0.0.1:8010/api"
 CURLRC = Path.home() / ".config/kimai/curlrc"
 HARVEST_ID = "harvest_id"
+# Every imported timesheet carries this tag from the moment it is made, so one
+# left without its harvest_id by an interrupted run can be told from time tracked
+# in Kimai.
+IMPORT_TAG = "harvest"
 DAY_STARTS = dt.time(9, 0)
 CUSTOMER_DEFAULTS = {"country": "US", "timezone": "America/Los_Angeles"}
 
@@ -114,6 +118,22 @@ def patch_differences(current, wanted):
     return {key: value for key, value in wanted.items() if current.get(key) != value}
 
 
+def ensure_tag(kimai):
+    """Kimai's API attaches only tags that exist; it won't make one. The tag is
+    hidden, so Kimai never offers it for time tracked there, and hidden tags are
+    left out of Kimai's lists, so it is made unless Kimai says it exists."""
+    if kimai.dry_run:
+        return
+    try:
+        kimai.call("POST", "/tags", {"name": IMPORT_TAG, "visible": False})
+    except RuntimeError as error:
+        if "already used" not in str(error):
+            raise
+        kimai.writes["POST /tags"] -= 1
+        if not kimai.writes["POST /tags"]:
+            del kimai.writes["POST /tags"]
+
+
 def find(existing, harvest_id, name_key):
     """The Kimai record for a Harvest one: by the Harvest id kept in its number,
     or else by name, for a record made before numbers were kept."""
@@ -178,10 +198,10 @@ def project_budget(project):
         budget, time_budget = 0.0, round(amount * 3600)
     else:
         sys.exit(f"Project {project['name']}: Harvest budget by {kind!r} has no Kimai equivalent")
-    wanted = {"budget": budget, "timeBudget": time_budget}
-    if project.get("budget_is_monthly") and (budget or time_budget):
-        wanted["budgetType"] = "month"
-    return wanted
+    monthly = project.get("budget_is_monthly") and (budget or time_budget)
+    # None means a budget for the project's lifetime; leaving it out would keep
+    # a monthly budget that Harvest no longer has.
+    return {"budget": budget, "timeBudget": time_budget, "budgetType": "month" if monthly else None}
 
 
 def sync_projects(kimai, projects, customer_ids, to_hide):
@@ -204,9 +224,9 @@ def sync_projects(kimai, projects, customer_ids, to_hide):
             if changes:
                 kimai.call("PATCH", f"/projects/{project_id}", changes)
         ids[project["id"]] = project_id
-        sync_project_rate(kimai, project_id, project["hourly_rate"])
         if not project["is_active"]:
             to_hide.append(f"/projects/{project_id}")
+        sync_project_rate(kimai, project_id, project["hourly_rate"])
     return ids
 
 
@@ -229,8 +249,14 @@ def laid_out(entries):
         by_day[entry["spent_date"]].append(entry)
     times = {}
     for day, day_entries in by_day.items():
-        cursor = dt.datetime.combine(dt.date.fromisoformat(day), DAY_STARTS)
+        date = dt.date.fromisoformat(day)
+        cursor = dt.datetime.combine(date, DAY_STARTS)
         for entry in sorted(day_entries, key=lambda e: (e["created_at"], e["id"])):
+            # Kimai takes an entry's day from its start. A day holding more than
+            # fifteen hours would push a start past midnight, so start from the
+            # day's beginning again: overlapping entries are allowed.
+            if cursor.date() != date:
+                cursor = dt.datetime.combine(date, dt.time(0, 0))
             end = cursor + dt.timedelta(seconds=round(entry["hours"] * 3600))
             times[entry["id"]] = (cursor.isoformat(), end.isoformat())
             cursor = end
@@ -281,7 +307,7 @@ def sync_timesheets(kimai, entries, user_id, project_ids, task_ids, max_deletion
             if found is not None:
                 kimai.call("PATCH", f"/timesheets/{found['id']}/meta", {"name": HARVEST_ID, "value": str(entry["id"])})
         if found is None:
-            created = kimai.call("POST", "/timesheets", {"user": user_id, **wanted})
+            created = kimai.call("POST", "/timesheets", {"user": user_id, "tags": IMPORT_TAG, **wanted})
             if created["id"] is not None:
                 kimai.call("PATCH", f"/timesheets/{created['id']}/meta", {"name": HARVEST_ID, "value": str(entry["id"])})
             continue
@@ -296,7 +322,10 @@ def sync_timesheets(kimai, entries, user_id, project_ids, task_ids, max_deletion
         }
         # Kimai's list of timesheets leaves out the hourly rate, so compare the
         # amount it gives instead: a different rate gives a different amount.
-        if "hourlyRate" in wanted:
+        # The amount only shows the rate is right while the duration is unchanged,
+        # so a new duration always sends the rate too.
+        same_times = (current["begin"], current["end"]) == (wanted["begin"], wanted["end"])
+        if "hourlyRate" in wanted and same_times:
             hours = round(entry["hours"] * 3600) / 3600
             if abs(found.get("rate", 0) - hours * wanted["hourlyRate"]) < 0.005:
                 current["hourlyRate"] = wanted["hourlyRate"]
@@ -306,6 +335,9 @@ def sync_timesheets(kimai, entries, user_id, project_ids, task_ids, max_deletion
         if changes.get("exported") is False:
             del changes["exported"]
             kept_invoiced.append(entry["id"])
+        tags = found.get("tags") or []
+        if IMPORT_TAG not in tags:
+            changes["tags"] = ",".join([*tags, IMPORT_TAG])
         if changes:
             kimai.call("PATCH", f"/timesheets/{found['id']}", changes)
     for timesheet in to_delete:
@@ -316,9 +348,11 @@ def sync_timesheets(kimai, entries, user_id, project_ids, task_ids, max_deletion
 
 def adopt(unclaimed, wanted):
     """A timesheet this script created but didn't get to label, if a run was cut short.
-    Everything it sent must match, so that time tracked in Kimai isn't taken for it."""
+    Only one carrying the import's tag qualifies, so time tracked in Kimai is never
+    taken for it."""
     for timesheet in unclaimed:
-        if (wall_time(timesheet["begin"]) == wanted["begin"] and wall_time(timesheet["end"]) == wanted["end"]
+        if (IMPORT_TAG in (timesheet.get("tags") or [])
+                and wall_time(timesheet["begin"]) == wanted["begin"] and wall_time(timesheet["end"]) == wanted["end"]
                 and ident(timesheet["project"]) == wanted["project"]
                 and ident(timesheet["activity"]) == wanted["activity"]
                 and (timesheet.get("description") or None) == wanted["description"]):
@@ -373,7 +407,11 @@ def compare(expected, actual):
 
 
 def check_archive(archive, entries, expected):
-    """Stops on an archive that holds fewer entries than Harvest said it had."""
+    """Stops on an archive that is missing anything, or holds fewer entries than
+    Harvest said it had. Runs before anything is written to Kimai."""
+    for endpoint in ("clients", "projects", "tasks", "time_entries"):
+        if not glob.glob(str(archive / endpoint / "page-*.json")):
+            sys.exit(f"{archive} has no {endpoint}; is it an archive made by Scripts/harvest-archive.py?")
     for page in sorted(glob.glob(str(archive / "time_entries" / "page-*.json"))):
         total = json.loads(Path(page).read_text()).get("total_entries")
         if total is not None and total != len(entries):
@@ -395,6 +433,8 @@ def main():
                         help="run even though Kimai has issued invoices")
     args = parser.parse_args()
 
+    if not (args.archive / "totals.json").is_file():
+        sys.exit(f"{args.archive} has no totals.json; is it a complete archive?")
     expected = json.loads((args.archive / "totals.json").read_text())
     entries = archived(args.archive, "time_entries", "time_entries")
     check_archive(args.archive, entries, expected)
@@ -424,6 +464,7 @@ def main():
     # hidden again afterwards, even when writing fails.
     to_hide = []
     try:
+        ensure_tag(kimai)
         task_ids = sync_activities(kimai, archived(args.archive, "tasks", "tasks"), to_hide)
         customer_ids = sync_customers(kimai, archived(args.archive, "clients", "clients"), to_hide)
         project_ids = sync_projects(kimai, archived(args.archive, "projects", "projects"), customer_ids, to_hide)
@@ -432,8 +473,14 @@ def main():
         else:
             sync_timesheets(kimai, entries, user_id, project_ids, task_ids, args.max_deletions)
     finally:
+        not_hidden = []
         for path in to_hide:
-            kimai.call("PATCH", path, {"visible": False})
+            try:
+                kimai.call("PATCH", path, {"visible": False})
+            except RuntimeError as error:
+                not_hidden.append(f"{path}: {error}")
+        if not_hidden:
+            print("Could not hide again what Harvest had archived:", *not_hidden, sep="\n  ", file=sys.stderr)
 
     for write, count in sorted(kimai.writes.items()):
         print(f"  {'would ' if args.dry_run else ''}{write}: {count}")

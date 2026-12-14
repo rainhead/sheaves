@@ -316,6 +316,12 @@ Changed after a Fable review of the code, the same day:
   Kimai's `number` field, so a rename in Harvest doesn't make a second record.
 - **The import checks that the admin's time zone is the user's,** since times
   are sent as wall-clock times.
+- **Imported timesheets are tagged "harvest"** in the request that makes them,
+  because the Harvest id can only be written after. A run cut short between the
+  two leaves a tagged timesheet, which the next run adopts; one without the tag
+  is never taken for imported time. The tag is hidden, so Kimai doesn't offer it
+  for time tracked there. (Found by CodeRabbit, with the smaller fixes listed in
+  the commit.)
 - **Kimai can't show time billed without time entries.** Invoice 14 (July 2026,
   $5,697) has two lines typed in by hand, 2.5 and 5.5 hours of Acartia
   maintenance for April and May, with no entries behind them. Kimai has the

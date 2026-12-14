@@ -33,6 +33,8 @@ deploy/kimai/kimai logs app  # anything else goes to `docker compose`
 
 The tailnet reaches it through `tailscale serve --bg --https=8447
 http://127.0.0.1:8010`, which outlives restarts. Never use `tailscale funnel`.
+Both ports are recorded in Hostess's list of ports, `hostess/ports.md` in
+`~/dev/workbench`; change it there if they move.
 
 ## Users
 
@@ -80,8 +82,8 @@ A dump holds the API tokens in plain text, so keep it private.
    and read its notes for anything about plugins or the API.
 2. Change the tag and the digest in the [Dockerfile](Dockerfile) together
    (`docker pull kimai/kimai2:<version>`, then
-   `docker image inspect --format '{{index .RepoDigests 0}}'`), and the image name
-   in [`compose.yml`](compose.yml). Raise `require` in the plugin's
+   `docker image inspect --format '{{index .RepoDigests 0}}' kimai/kimai2:<version>`),
+   and the image name in [`compose.yml`](compose.yml). Raise `require` in the plugin's
    [`composer.json`](plugins/SheavesBundle/composer.json) if the release needs it.
 3. Make a dump, then `kimai up`. Kimai migrates its database as it starts.
 4. Check that the plugin still loads:
