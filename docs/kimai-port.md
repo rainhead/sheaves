@@ -368,6 +368,155 @@ below. Then have a Fable review the plan and the mapping before any code.
 - How project budgets (`budget.rs`) map onto Kimai's `budget`, `timeBudget` and
   `budgetType`.
 
+#### The design, proposed on 2026-12-14
+
+In Kimai each entry is one run of a timer, and has a start and an end. Below,
+*entry* means a Kimai timesheet and *row* means what the day view shows: the
+day's entries for one project, task and note, added together.
+
+**Entries and rows.**
+
+- The queue, the local ids that are swapped for server ids, and presence deal in
+  entries only, as they deal in Harvest entries now.
+- The tracker keeps the day's entries and builds the rows from them with a pure
+  function. `TrackedEntry`, the record both apps show, becomes the row. Its new
+  `runs` field lists the row's entries, oldest first. Its `id` is the id of its
+  oldest entry, so the row keeps its identity while runs are added. Its
+  `banked_hours` is the length of its finished entries. Its `timer_started_at` is
+  the start of its running entry, if it has one.
+- Entries belong to the same row when they share the day, project, task, note
+  *and invoiced state*. An invoiced entry and a new one with the same note are
+  two rows, so an action on a row never touches entries Kimai would refuse to
+  change. A row is locked when its entries are invoiced.
+- An entry's day is the day of its start in the Kimai user's time zone, which
+  is how Kimai reports it. A run that crosses midnight stays on the day it
+  started, as a Harvest timer did.
+
+**The changes the queue sends.** `Restart` and `Adjust` go. Each remaining
+change names one entry.
+
+| Change | Kimai request | Notes |
+| --- | --- | --- |
+| `Create { local, target, notes, begin, end }` | `POST /api/timesheets` with `begin`, and `end` unless the timer is running | No `spent_date`: Kimai takes the day from `begin`. |
+| `Stop { id, ended_at, run }` | `PATCH /api/timesheets/{id}` with `end` | Reads the entry first; see below. |
+| `Update { id, notes, target, begin, end }` | `PATCH /api/timesheets/{id}` with whichever are set | Moving the start of a running entry replaces `Adjust`. Sending it twice does no harm. |
+| `Delete { id }` | `DELETE /api/timesheets/{id}` | |
+| (presence) | `PATCH /api/timesheets/{id}/meta` with `sheaves_presence` | Written on the running entry, as now. Cleared when the entry stops. |
+
+Tried on the server on 2026-12-14, with entries made and deleted on the admin
+account: a create may begin in the past, a running entry's start can be moved
+with `PATCH`, and sending the same `PATCH end` twice leaves the entry as the
+first one did.
+
+All times are sent as wall-clock times in the Kimai user's zone, converted from
+`Timestamp` against that zone, never the machine's. When clocks go back, the
+repeated hour is ambiguous; the earlier reading is used. Kimai stores whole
+seconds, so a `Timestamp` is rounded down to the second before it is sent.
+
+**What each row action becomes.**
+
+- **Start** on a target and note that already have a row today resumes that
+  row, as it does now. Otherwise it creates an entry from now.
+- **Resume** creates a new entry from now, with the row's project, task and
+  note. Kimai's restart endpoint isn't used: calling it twice makes two
+  entries, and with `copy=all` it copies the old run's presence onto the new
+  timer.
+- **Stop** stops the row's running entry. If that entry's create is still
+  queued, the stop is folded into it as an end, as now. `amend_create` can only
+  ever add an end: reopening a queued create would need one entry to hold a gap.
+- **Switching** to another row queues the stop of the running entry before the
+  new create, as now. Kimai's own stop of the running entry, when another is
+  created, uses the server's clock, so it must never be the one that counts.
+- **Editing the note, or moving the row** to another project or task, sends one
+  `Update` per entry in the row. If Kimai refuses one of them (it was deleted,
+  say), the others still land, and the next sync shows the row split. That is
+  what the server holds, so it is the honest result.
+- **Editing the total of a stopped row** changes its latest entry's end. If the
+  new total is shorter than the row's other entries together, the newest
+  entries are deleted until it fits, and the newest one left is shortened.
+- **Editing the total of a running row** moves the running entry's start so that
+  the row adds up to the new total now. If that start would land before the
+  entry's earlier runs ended, the older entries are shortened or deleted as
+  above, and the running entry starts now.
+- **Deleting a row** deletes each of its entries.
+- **Logging time without a timer.** For today, the entry ends now and starts
+  that many hours earlier, but not before midnight; if that isn't long enough,
+  it starts at midnight and ends that many hours later. For another day, it
+  starts at 09:00 that day, as the import's entries do. Overlapping entries are
+  allowed.
+- **Trimming an absence and carrying on** stops the running entry at the moment
+  the user left and creates a new one from the moment they came back. **Trimming
+  and stopping** stops it at the moment they left. **Trimming and logging the
+  absence elsewhere** also creates an entry for the absence with its real start
+  and end. Harvest could only record its length.
+
+**A create sent before, whose fate is unknown.** The queue looks for it before
+posting again, as now, but the match is now exact: the same user, project,
+task, note and start, to the second, on an entry not already claimed. If an
+entry is found that has ended while the create wanted it running, someone has
+stopped it since, and that stop stands.
+
+**A stop reads the entry before it ends it.**
+
+- Still running: the stop sets its end.
+- Already ended by this queue's own earlier attempt: done.
+- Already ended by someone else: their stop stands, unless the entry was ended
+  by a trim on another machine, which ended it and started a new entry in the
+  same row. So, when the entry has ended, the stop looks at the running entry
+  (`GET /api/timesheets/active`). If one is running in the same row and began
+  before the user pressed stop, allowing two minutes for clocks that disagree,
+  the stop ends that one instead. If it began after, the later action wins and
+  the stop is dropped.
+- Deleted: dropped.
+
+A stop no longer has to work out hours. The end it sends is the moment the user
+pressed stop, which doesn't conflict with a start moved by a trim on another
+machine.
+
+**A create that lands late.** Two machines can resume the same row while one of
+them is offline. The offline one's create lands late, with a start in the past,
+and Kimai then stops the other machine's entry at the server's time, counting
+the overlap twice. (Tried on the server on 2026-12-14: an entry begun ten
+minutes ago, created while another ran, stopped the other at the server's
+"now", and the two overlapped by ten minutes.) So, before posting a create whose start is more than two
+minutes old, the queue reads the running entry. If one is running in the same
+row and began after this create's start, the create is dropped: that entry
+already holds the time from its start, and the late create would only
+duplicate it. If one is running elsewhere, which this queue knew nothing about,
+the queue stops it at this create's start before posting, since that is when
+the user switched.
+
+**Presence.** Unchanged in kind. The board is the running entry's
+`sheaves_presence` field instead of Harvest's `external_reference`, read with
+`GET /api/timesheets/active` and written with `PATCH .../meta`. A resume makes a
+new entry, so the board starts empty for each run, which is what it already
+assumes: it covers only the run since the timer started.
+
+**Reading the day.** `GET /api/timesheets?begin=<day 00:00>&end=<day 23:59:59>`
+for the signed-in user, with `full=true` for the custom fields, plus
+`GET /api/timesheets/active`, as now. The user is `GET /api/users/me`.
+
+**Settings.** The first weekday comes from the user's `first_weekday`
+preference, and the weekly capacity from the `work_monday` to `work_sunday`
+preferences, added together. Kimai has no account-wide time format. Sheaves
+shows hours and minutes, as Peter's Harvest account did.
+
+**Budgets.** A project's `budget` is money and its `timeBudget` is seconds, and
+`budgetType: "month"` makes either one monthly. Kimai's API doesn't report how
+much of a budget is spent, so the tracker adds up the project's entries for the
+month, or for all time, from `GET /api/timesheets?project=<id>`. At Peter's
+volume that is one or two pages.
+
+**The connection.** Signing in takes the server's address and an API token.
+The queue's owner becomes the server's address and the user id. The queue,
+the saved snapshot and the record of resolved ids are stored in files with new
+names, so the Harvest era's files are never read as Kimai's. Harvest and Kimai
+ids are both integers, and one read as the other would name the wrong entry.
+Phase 6 drains the Harvest queue first, and the old files are then deleted.
+
+**Removed with Harvest:** `StoppedRun::hours_against`, `storable_hours`,
+`Restart`, `Adjust`, `external_reference` and `wants_timestamp_timers`.
+
 ### Phase 4: port the core (either machine, several days; Opus)
 
 Replace `client.rs` and `models.rs` with a client for Kimai's API, and rework
