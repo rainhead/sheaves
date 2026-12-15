@@ -1,0 +1,19 @@
+# Kimai settings for Sheaves' server, loaded after Kimai's own. The reasons are in
+# docs/kimai-port.md.
+kimai:
+    timesheet:
+        # Sheaves sends exact start and end times. Kimai's default rounds a start
+        # down and an end up to the minute on every save, which adds up to two
+        # minutes each time a timer is resumed, and would stop imported Harvest
+        # hours from matching.
+        rounding:
+            default:
+                days: ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
+                begin: 0
+                end: 0
+                duration: 0
+                mode: default
+        rules:
+            # Editing a row's total in Sheaves lengthens its latest entry, which
+            # can overlap the next one. Never turn this off.
+            allow_overlapping_records: true

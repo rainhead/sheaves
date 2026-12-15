@@ -27,3 +27,6 @@ Config/Local.xcconfig
 # Never commit credentials; the app keeps the Harvest token in the Keychain.
 *.pat
 secrets.json
+
+# Python bytecode, from loading a script in Scripts/ as a module
+__pycache__/

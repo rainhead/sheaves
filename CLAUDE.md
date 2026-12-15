@@ -36,6 +36,7 @@ On Hostess (Ubuntu, GNOME), in `~/dev/sheaves`:
 cargo test -p sheaves-gnome                        # the GNOME app; not a default member
 cargo run -p sheaves-gnome                         # into the session, if run from it
 SHEAVES_RENDER=docs/images cargo run -p sheaves-gnome   # the window, from the demo account
+deploy/kimai/kimai up                              # the Kimai server; see its README
 ```
 
 Over SSH, launch into the logged-in session with `XDG_RUNTIME_DIR=/run/user/$(id -u)
@@ -43,8 +44,9 @@ WAYLAND_DISPLAY=wayland-0 DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bu
 
 Signing lives in `Config/Local.xcconfig` (git-ignored, see the example beside it).
 
-The port to GNOME runs in phases; `docs/gnome-port.md` is the plan and records what
-each phase decided.
+Sheaves is moving from Harvest to a Kimai server on Hostess, in phases;
+`docs/kimai-port.md` is the plan and records what each phase decided. The port to
+GNOME ran the same way, and `docs/gnome-port.md` records it.
 
 ## Platform traps that have already cost a day
 

@@ -1,0 +1,18 @@
+{
+    "name": "rainhead/sheaves-bundle",
+    "description": "The fields Sheaves keeps on Kimai timesheets",
+    "type": "kimai-plugin",
+    "version": "0.1.0",
+    "license": "MIT",
+    "autoload": {
+        "psr-4": {
+            "KimaiPlugin\\SheavesBundle\\": ""
+        }
+    },
+    "extra": {
+        "kimai": {
+            "require": 27500,
+            "name": "Sheaves"
+        }
+    }
+}
