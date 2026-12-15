@@ -533,8 +533,9 @@ reads, not from what the queue remembers, since the note may have changed.
   ends the entry and starts a new one in the same row, so the stop reads the
   running entry. If one is running in the entry's row (project, task and note,
   on any day) and began before the user pressed stop, the stop ends that one
-  instead, at the stop's time, or at its start if it began within the two
-  minutes before. Otherwise the other machine's stop stands.
+  instead, at the stop's time. If it began up to two minutes after the stop,
+  the clocks disagree, and the stop ends it at its start. Otherwise the other
+  machine's stop stands.
 - Deleted: dropped.
 
 A stop folds into its create while the create is unsent, whatever else is
@@ -547,7 +548,8 @@ another of Peter's timer entries, so he can fix it with a click: keep one,
 or cut the other at the first's end. Time logged without a timer carries the
 hidden tag `logged`, and isn't counted, because logging an hour of a meeting
 while a timer ran is ordinary. Nothing here deletes or shortens an entry on
-its own.
+its own. A run can cross midnight, so the check reads entries from the start of
+the day before the one shown, not only the day's own.
 
 **Presence.** Unchanged in kind. The board is the running entry's
 `sheaves_presence` field instead of Harvest's `external_reference`, read with
@@ -610,7 +612,9 @@ of the other timer, so two would run.
 **Left for phase 4,** with no design change needed:
 
 - A row's id changes when its oldest entry is deleted or invoiced, and the apps
-  hold rows by id, so they must look a row up by any of its entries' ids.
+  hold rows by id. So the tracker remembers, from one refresh to the next,
+  which row each entry belonged to, and an id whose entry has gone resolves to
+  the row its other entries are in now.
 - How the tracker learns that its create was posted already ended, so the
   machine stops showing a running timer and stops writing presence.
 - `/active` returns a list; with the hard limit at 1 it holds one entry at
