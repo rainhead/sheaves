@@ -463,7 +463,9 @@ wall-clock text. Kimai keeps whole seconds and drops fractions.
 - **Logging time without a timer.** For today, the entry ends now and starts
   that many hours earlier, but not before midnight; if that isn't long enough,
   it starts at midnight and ends that many hours later. For another day, it
-  starts where that day's last entry ends, or at 09:00 when the day is empty.
+  starts where that day's last entry ends, or at 09:00 when the day is empty,
+  but never after 23:59:59 of that day: Kimai files an entry under the day it
+  starts, and the last entry can run past midnight.
   Overlapping entries are allowed, and so are entries that end in the future.
 - **Trimming an absence and carrying on** stops the running entry at the moment
   the user left and creates a new one from the moment they came back. Across
@@ -534,14 +536,24 @@ always returns objects. The user is `GET /api/users/me`.
 **Permissions the server must grant.** Kimai's ordinary user role can't see a
 project's budget (`budget_project`, `time_project`), the money a timesheet
 earns (`view_rate_own_timesheet`), or the weekly hours in the preferences
-(`contract`). Peter is the only user, so `local.yaml` grants these to
-`ROLE_USER`. Without them the API leaves the fields out, and nothing fails.
+(`contract_other_profile`, which is what Kimai's check named `contract`
+asks for). Peter is the only user, so `local.yaml` grants these to `ROLE_USER`;
+lists under `kimai.permissions.roles` there are added to Kimai's own. Without
+them the API leaves the fields out, and nothing fails. A permission name Kimai
+doesn't know is accepted silently too, so phase 4 checks each one through the
+API as `peter`.
 
 **Settings to pin in `local.yaml`,** which Kimai's defaults already allow but
 which the design depends on: entries that end in the future, entries of zero
-length, one running entry at a time (`active_entries.hard_limit: 1`), and no
-limit on how long a timer may run. Phase 4 checks whether the admin's settings
-page can override the file.
+length, one running entry at a time (`active_entries.hard_limit: 1`), no limit
+on how long a timer may run, and time past a project's budget
+(`allow_overbooking_budget`; without it, ending a timer on a project over
+budget is refused, and the stop would be discarded). Kimai's settings page
+overrides the file: every value saved there goes into the
+`kimai2_configuration` table and wins, and saved role permissions win the same
+way. So the README says not to change these on the settings page, and the core
+reads `GET /api/config/timesheet` at sign-in and warns when the hard limit,
+future times or overlapping differ from what it needs.
 
 **Settings.** The first weekday comes from the user's `first_weekday`
 preference, and the weekly capacity from the `work_monday` to `work_sunday`
