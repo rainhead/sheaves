@@ -476,50 +476,78 @@ wall-clock text. Kimai keeps whole seconds and drops fractions.
   an entry for the absence with its real start and end. Harvest could only
   record its length.
 
+**Changes made on two machines while one was offline.** Neither Harvest nor
+Kimai lets a client make a change conditional on nobody having changed the
+entry since it last read it, so a machine back online replays what the user did
+against a server that may have moved on. Two reviews of this design each found
+a new order of events that a rule based on guessing got wrong, and the Harvest
+code has the same holes. (Under Harvest, the Mac resuming offline at 09:00,
+then a resume and stop on Hostess from 11:00 to 11:30, ends with the half hour
+overwritten and a timer running that Peter stopped.) So the design takes the
+Harvest code's level of care, adds one rule for the hazard Kimai adds, and
+shows what's left for Peter to fix, rather than guess further. Kimai keeps
+each run as its own entry, so a conflict that Harvest hid as a wrong total
+shows up here as two entries that overlap.
+
+The exact fix is compare-and-swap through the Sheaves plugin: creates that land
+at most once, edits that apply only to the version they read, and switching
+timers in one step. It is [issue #69](https://github.com/rainhead/sheaves/issues/69),
+for after the switch.
+
 **A running create reads the running entry first.** Kimai stops any running
 entry when it receives a running create, at the server's clock. (Tried on the
 server on 2026-12-14: an entry begun ten minutes ago, created while another
 ran, stopped the other at the server's "now", and the two overlapped by ten
-minutes.) A create sent late by a machine that was offline would count the
-overlap twice. So every running create first reads `GET /api/timesheets/active`:
+minutes.) So every running create first reads `GET /api/timesheets/active`:
 
 - An entry that began before this create's start is ended at this create's
   start with `PATCH end`, which is when the user switched.
 - If an entry began after this create's start, someone started it later, and
   the later start wins. This create is posted already ended, at that entry's
-  start. Kimai stops nothing for a create that has ended, and the earlier time
-  is kept.
+  start. Kimai stops nothing for a create that has ended.
+- Otherwise the create is posted running. A run that another machine started
+  and ended meanwhile is not looked for; it shows as an overlap.
 
-Example: the Mac, offline, resumes a row at 09:00. At 11:00 Peter resumes the
-same row on Hostess. The Mac reconnects at 11:05, finds Hostess's entry running
-since 11:00, and posts its own as 09:00 to 11:00.
+The read and the post are two requests, so Kimai's own stop can still happen
+between them; it would show as an overlap too.
 
 **A create sent before, whose fate is unknown.** The queue looks for it before
-posting again, as now, but the match is now exact: the same user, project,
-task, note and start, to the second, and the same end for a create that has
-one, on an entry not already claimed. If an entry is found that has ended while
-the create wanted it running, someone has stopped it since, and that stop
-stands. A local id whose create was posted ended, or adopted, resolves to that
-entry like any other.
+posting again, as now: the same user, project, task and start, to the second,
+on an entry not already claimed. The note and end aren't matched, because
+another machine may have changed them since. A local id whose create was
+posted ended, or adopted, resolves to that entry like any other.
 
-**A stop reads the entry before it ends it.**
+**A stop reads the entry before it ends it,** as the Harvest code reads the
+entry back (`StoppedRun::hours_against`). It takes the row from the entry it
+reads, not from what the queue remembers, since the note may have changed.
 
 - Still running, and begun before the user pressed stop: the stop sets its end.
-- Still running, but begun after the stop (a total typed on another machine
-  moved its start): the stop ends it at its start, a zero-length run, rather
-  than send an end Kimai would refuse.
-- Ended, at exactly the end this stop sent, to the second: an earlier attempt
-  of this stop landed. Done.
-- Ended at any other moment: someone else ended it, perhaps a trim on another
-  machine that ended it and started a new entry in the same row. So the stop
-  reads the running entry. If one is running in the same row, by project, task
-  and note on any day, and began before the user pressed stop, allowing two
-  minutes for clocks that disagree, the stop ends that one instead. If it began
-  after, the later action wins and the stop is dropped.
+- Still running, but begun after the stop. Within two minutes, the clocks
+  disagree, and the stop ends it at its start. Later than that, someone changed
+  it after the user pressed stop, and the later action wins: the stop is
+  dropped.
+- Ended at the end this queue itself wrote, whether by this stop's earlier
+  attempt or by posting the create already ended: the stop sets the end to its
+  own time if that is earlier, and is otherwise done.
+- Ended at any other moment: someone else ended it. A trim on another machine
+  ends the entry and starts a new one in the same row, so the stop reads the
+  running entry. If one is running in the entry's row (project, task and note,
+  on any day) and began before the user pressed stop, the stop ends that one
+  instead, at the stop's time, or at its start if it began within the two
+  minutes before. Otherwise the other machine's stop stands.
 - Deleted: dropped.
 
-A stop no longer works out hours. `StoppedRun` holds the moment the user
-pressed stop and the end it sent, if it has been sent.
+A stop folds into its create while the create is unsent, whatever else is
+queued behind it: with times rather than totals, the Harvest reason for
+refusing is gone. `StoppedRun` holds the moment the user pressed stop and the
+end it sent, if it has been sent.
+
+**Overlaps are shown.** The day view marks a timer's entry that overlaps
+another of Peter's timer entries, so he can fix it with a click: keep one,
+or cut the other at the first's end. Time logged without a timer carries the
+hidden tag `logged`, and isn't counted, because logging an hour of a meeting
+while a timer ran is ordinary. Nothing here deletes or shortens an entry on
+its own.
 
 **Presence.** Unchanged in kind. The board is the running entry's
 `sheaves_presence` field instead of Harvest's `external_reference`, read with
@@ -579,9 +607,23 @@ of today's tested logic. It was rejected again because its start and end times
 would be fiction, and reopening an entry by clearing its end skips Kimai's stop
 of the other timer, so two would run.
 
-**Left for phase 4,** with no design change needed: a row's id changes when its
-oldest entry is deleted or invoiced, and the apps hold rows by id, so they must
-look a row up by any of its entries' ids.
+**Left for phase 4,** with no design change needed:
+
+- A row's id changes when its oldest entry is deleted or invoiced, and the apps
+  hold rows by id, so they must look a row up by any of its entries' ids.
+- How the tracker learns that its create was posted already ended, so the
+  machine stops showing a running timer and stops writing presence.
+- `/active` returns a list; with the hard limit at 1 it holds one entry at
+  most, and the core should log anything else.
+- Which midnight clamps a typed total when the running entry began yesterday,
+  and which entry is the latest when two share a start.
+- Budgets: a running entry reports 0 for its length and rate, a page holds at
+  most 500 entries (the largest project has 335 now), and whether time that
+  isn't billable counts against a money budget.
+- Whether `PATCH .../meta` accepts an empty value to clear presence.
+- A row's `is_billable`, `updated_at` and `is_pending` when its entries differ.
+- `log_time` for a day the tracker hasn't loaded must read that day first, to
+  find where its last entry ends.
 
 **Removed with Harvest:** `StoppedRun::hours_against`, `storable_hours`,
 `Restart`, `Adjust`, `external_reference`, `wants_timestamp_timers` and the
