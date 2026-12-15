@@ -134,25 +134,30 @@ def ensure_tag(kimai):
             del kimai.writes["POST /tags"]
 
 
-def find(existing, harvest_id, name_key):
+def find(existing, harvest_id, name_key, claimed):
     """The Kimai record for a Harvest one: by the Harvest id kept in its number,
-    or else by name, for a record made before numbers were kept."""
-    for record in existing:
-        if record.get("number") == str(harvest_id):
-            return record
-    for record in existing:
-        if name_key(record):
-            return record
-    return None
+    or else by name, for a record made before numbers were kept. The name is
+    tried only on a record with no Harvest id yet and not already paired in this
+    run, so two Harvest records with one name can't share a Kimai record.
+    `claimed` collects the ids of the records paired so far."""
+    found = next((record for record in existing if record.get("number") == str(harvest_id)), None)
+    if found is None:
+        found = next((record for record in existing
+                      if not record.get("number") and record["id"] not in claimed and name_key(record)),
+                     None)
+    if found is not None:
+        claimed.add(found["id"])
+    return found
 
 
 def sync_activities(kimai, tasks, to_hide):
     existing = kimai.call("GET", "/activities?globals=1&visible=3")
     ids = {}
+    claimed = set()
     for task in tasks:
         wanted = {"name": task["name"], "number": str(task["id"]), "visible": True,
                   "billable": task["billable_by_default"]}
-        found = find(existing, task["id"], lambda a: a["name"] == task["name"])
+        found = find(existing, task["id"], lambda a: a["name"] == task["name"], claimed)
         if found is None:
             ids[task["id"]] = kimai.call("POST", "/activities", wanted)["id"]
         else:
@@ -168,10 +173,11 @@ def sync_activities(kimai, tasks, to_hide):
 def sync_customers(kimai, clients, to_hide):
     existing = kimai.call("GET", "/customers?visible=3")
     ids = {}
+    claimed = set()
     for client in clients:
         wanted = {"name": client["name"], "number": str(client["id"]), "visible": True,
                   "currency": client["currency"]}
-        found = find(existing, client["id"], lambda c: c["name"] == client["name"])
+        found = find(existing, client["id"], lambda c: c["name"] == client["name"], claimed)
         if found is None:
             # Harvest keeps an address as one text; Kimai's API wants it in lines.
             # Peter's clients have none, so it isn't copied.
@@ -207,6 +213,7 @@ def project_budget(project):
 def sync_projects(kimai, projects, customer_ids, to_hide):
     existing = kimai.call("GET", "/projects?visible=3")
     ids = {}
+    claimed = set()
     for project in projects:
         if project["bill_by"] not in ("Project", "none"):
             sys.exit(f"Project {project['name']} bills by {project['bill_by']}; only one rate per project is handled")
@@ -214,7 +221,7 @@ def sync_projects(kimai, projects, customer_ids, to_hide):
         wanted = {"name": project["name"], "number": str(project["id"]), "visible": True,
                   "billable": project["is_billable"], "globalActivities": True, **project_budget(project)}
         found = find(existing, project["id"],
-                     lambda p: ident(p["customer"]) == customer and p["name"] == project["name"])
+                     lambda p: ident(p["customer"]) == customer and p["name"] == project["name"], claimed)
         if found is None:
             project_id = kimai.call("POST", "/projects", {"customer": customer, **wanted})["id"]
         else:

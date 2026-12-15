@@ -103,6 +103,28 @@ class Harvest:
         raise RuntimeError(f"{url} kept failing")
 
 
+def fetch_pdf(url):
+    """An invoice's PDF, which is public at its address and needs no token, or
+    None and the reason it couldn't be fetched. Retried as `Harvest.get` retries,
+    and also after a dropped connection, a failed lookup or a timeout, so one
+    invoice can't end the whole archive."""
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    problem = "kept failing"
+    for attempt in range(5):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                return response.read(), None
+        except urllib.error.HTTPError as error:
+            if error.code != 429 and error.code < 500:
+                return None, f"failed with {error.code}"
+            problem = f"kept failing with {error.code}"
+            time.sleep(int(error.headers.get("Retry-After", "15")))
+        except OSError as error:
+            problem = f"could not be fetched: {error}"
+            time.sleep(15)
+    return None, problem
+
+
 def save(path, body):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(body)
@@ -161,10 +183,18 @@ def totals(entries):
     }
 
 
+def subtotal(invoice):
+    """An invoice's amount before tax and discount, which is what its lines add
+    up to. Harvest's `amount` includes both; a tax or discount it doesn't have
+    is null. Billed expenses would count here too, but Peter tracks none."""
+    return (invoice["amount"] - (invoice.get("tax_amount") or 0) - (invoice.get("tax2_amount") or 0)
+            + (invoice.get("discount_amount") or 0))
+
+
 def invoices_unlike_their_time(invoices, entries):
-    """Invoices whose amount isn't the time entries billed on them, such as one with
-    a line typed in by hand. Kimai knows only the entries, so this is what it
-    won't show as invoiced."""
+    """Invoices whose lines aren't the time entries billed on them, such as one
+    with a line typed in by hand. Kimai knows only the entries, so this is what
+    it won't show as invoiced."""
     billed = defaultdict(float)
     for entry in entries:
         if entry.get("invoice"):
@@ -173,7 +203,7 @@ def invoices_unlike_their_time(invoices, entries):
         {"number": invoice["number"], "issued": invoice["issue_date"], "amount": invoice["amount"],
          "time_entries": round(billed[invoice["id"]], 2)}
         for invoice in invoices
-        if abs(invoice["amount"] - billed[invoice["id"]]) > 0.005
+        if abs(subtotal(invoice) - billed[invoice["id"]]) > 0.005
     ]
 
 
@@ -215,14 +245,9 @@ def main():
             url = f"{API}invoices/{invoice['id']}/{endpoint}"
             if fetch_pages(harvest, folder / endpoint, url, key) is None:
                 failures.append(f"invoice {invoice['number']}: its {endpoint} could not be read")
-        # The client's view of an invoice is public at this address, so it needs no token.
-        pdf_url = f"{company['base_uri']}/client/invoices/{invoice['client_key']}.pdf"
-        request = urllib.request.Request(pdf_url, headers={"User-Agent": USER_AGENT})
-        try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                body = response.read()
-        except urllib.error.HTTPError as error:
-            failures.append(f"invoice {invoice['number']}: its PDF failed with {error.code}")
+        body, problem = fetch_pdf(f"{company['base_uri']}/client/invoices/{invoice['client_key']}.pdf")
+        if body is None:
+            failures.append(f"invoice {invoice['number']}: its PDF {problem}")
             continue
         if not body.startswith(b"%PDF"):
             failures.append(f"invoice {invoice['number']}: its PDF address returned something else")
