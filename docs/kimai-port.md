@@ -405,7 +405,7 @@ change names one entry.
 
 | Change | Kimai request | Notes |
 | --- | --- | --- |
-| `Create { local, target, notes, begin, end }` | `POST /api/timesheets` with `begin`, and `end` unless the timer is running | No `spent_date`: Kimai takes the day from `begin`. A running create reads the running entry first; see below. |
+| `Create { local, target, notes, begin, end }` | `POST /api/timesheets` with `begin`, and `end` unless the timer is running, and the header `X-Sheaves-Create-Id: <local>` | No `spent_date`: Kimai takes the day from `begin`. A running create reads the running entry first; see below. |
 | `Stop { id, ended_at }` | `PATCH /api/timesheets/{id}` with `end` | Reads the entry first; see below. |
 | `Update { id, notes, target, begin, end }` | `PATCH /api/timesheets/{id}` with whichever are set | Moving the start of a running entry replaces `Adjust`. Sending it twice does no harm. |
 | `Delete { id }` | `DELETE /api/timesheets/{id}` | |
@@ -508,14 +508,26 @@ minutes.) So every running create first reads `GET /api/timesheets/active`:
 - Otherwise the create is posted running. A run that another machine started
   and ended meanwhile is not looked for; it shows as an overlap.
 
-The read and the post are two requests, so Kimai's own stop can still happen
-between them; it would show as an overlap too.
+**Accepted until #69.** The read and the post are two requests. If another
+machine starts a timer between them, this create stops it at the server's
+clock, though Peter expects it to keep running; the day view shows the
+overlap, and he restarts it. Two machines starting timers in the same second
+meet neither rule above, and the create stops the other timer the same way.
+Both need a timer started on each machine within moments, which one person
+rarely does.
 
-**A create sent before, whose fate is unknown.** The queue looks for it before
-posting again, as now: the same user, project, task and start, to the second,
-on an entry not already claimed. The note and end aren't matched, because
-another machine may have changed them since. A local id whose create was
-posted ended, or adopted, resolves to that entry like any other.
+**A create sent before, whose fate is unknown.** Each create carries the
+local id the app made for it, in a request header (`X-Sheaves-Create-Id`). The
+Sheaves plugin saves it on the new entry, in a hidden custom field
+(`sheaves_create_id`), inside the same database transaction as the create, so
+an entry never exists without it. Before posting again, the queue lists the
+user's entries from the day before the create's start to the day after, and
+adopts the one carrying its id. This finds the entry even if another machine
+has since moved it to another task or changed its note or times, and it can't
+adopt someone else's entry. It doesn't stop a create from landing twice if two
+attempts are both in flight; that guarantee is part of
+[issue #69](https://github.com/rainhead/sheaves/issues/69). A local id whose
+create was posted ended, or adopted, resolves to that entry like any other.
 
 **A stop reads the entry before it ends it,** as the Harvest code reads the
 entry back (`StoppedRun::hours_against`). It takes the row from the entry it
@@ -529,10 +541,12 @@ reads, not from what the queue remembers, since the note may have changed.
 - Ended at the end this queue itself wrote, whether by this stop's earlier
   attempt or by posting the create already ended: the stop sets the end to its
   own time if that is earlier, and is otherwise done.
+- Invoiced: dropped. Its time is billed, and a newer run with the same note is
+  another row.
 - Ended at any other moment: someone else ended it. A trim on another machine
   ends the entry and starts a new one in the same row, so the stop reads the
   running entry. If one is running in the entry's row (project, task and note,
-  on any day) and began before the user pressed stop, the stop ends that one
+  on any day, and not invoiced) and began before the user pressed stop, the stop ends that one
   instead, at the stop's time. If it began up to two minutes after the stop,
   the clocks disagree, and the stop ends it at its start. Otherwise the other
   machine's stop stands.
@@ -549,7 +563,9 @@ or cut the other at the first's end. Time logged without a timer carries the
 hidden tag `logged`, and isn't counted, because logging an hour of a meeting
 while a timer ran is ordinary. Nothing here deletes or shortens an entry on
 its own. A run can cross midnight, so the check reads entries from the start of
-the day before the one shown, not only the day's own.
+the day before the one shown, not only the day's own. A run longer than a day
+is marked on its own, as a timer most likely left running by mistake, so an
+overlap it causes further back is still seen.
 
 **Presence.** Unchanged in kind. The board is the running entry's
 `sheaves_presence` field instead of Harvest's `external_reference`, read with
@@ -613,8 +629,10 @@ of the other timer, so two would run.
 
 - A row's id changes when its oldest entry is deleted or invoiced, and the apps
   hold rows by id. So the tracker remembers, from one refresh to the next,
-  which row each entry belonged to, and an id whose entry has gone resolves to
-  the row its other entries are in now.
+  which row each entry belonged to. An id whose entry has gone, or has been
+  invoiced since, resolves to the row the rest of its entries are in now,
+  which isn't invoiced; an id of an entry that was always in an invoiced row
+  resolves to that locked row, and the action is refused there.
 - How the tracker learns that its create was posted already ended, so the
   machine stops showing a running timer and stops writing presence.
 - `/active` returns a list; with the hard limit at 1 it holds one entry at
@@ -638,7 +656,9 @@ midnight guard in `TrimAndLog`.
 Replace `client.rs` and `models.rs` with a client for Kimai's API, and rework
 the queue, the tracker and the presence board (`peers/board.rs`) as phase 3
 decided. Signing in takes a server address and an API token, not an account id
-and a token. Locking comes from `exported`. Harvest's and Kimai's ids are both
+and a token. The Sheaves plugin gains the `sheaves_create_id` field and
+saves the create's header into it, and `local.yaml` gains the permissions and
+pinned settings phase 3 lists. Locking comes from `exported`. Harvest's and Kimai's ids are both
 integers, so the saved snapshot and the queue's record of resolved ids must be
 discarded at the switch, not only the changes still waiting. Rebuild the demo
 account and the test fixtures from real responses recorded
