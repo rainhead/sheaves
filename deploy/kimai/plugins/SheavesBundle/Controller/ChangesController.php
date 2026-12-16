@@ -38,8 +38,15 @@ use Symfony\Component\Security\Http\Attribute\IsGranted;
 #[IsGranted('API')]
 final class ChangesController extends AbstractController
 {
-    /** Says whether the change was applied now (`yes`) or before (`no`). */
+    /**
+     * Says whether the change was applied now (`yes`), before (`no`), or, for a
+     * stop, not at all because the entry's end changed since it was read
+     * (`conflict`).
+     */
     public const APPLIED = 'X-Sheaves-Applied';
+
+    /** How many change ids an entry keeps. The queue sends one change at a time. */
+    private const KEPT_CHANGES = 20;
 
     /** The tag Sheaves puts on time logged without a timer. */
     private const LOGGED_TAG = 'logged';
@@ -63,10 +70,17 @@ final class ChangesController extends AbstractController
             return $this->problem(400, 'A change needs an id, a UUID.');
         }
         $id = strtolower($id);
-        $create = $request->request->all()['create'] ?? null;
-        if (!\is_array($create)) {
-            return $this->problem(400, 'Unknown change: only "create" is accepted so far.');
+        $machine = $request->request->get('machine');
+        if (!\is_string($machine) || preg_match('/^[0-9a-z]{0,16}$/', $machine) !== 1) {
+            return $this->problem(400, 'A change needs the id of the machine that sent it.');
         }
+        $body = $request->request->all();
+        $kinds = array_values(array_intersect(['create', 'update', 'stop', 'delete'], array_keys($body)));
+        if (\count($kinds) !== 1 || !\is_array($body[$kinds[0]])) {
+            return $this->problem(400, 'A change is exactly one of create, update, stop or delete.');
+        }
+        [$kind, $fields] = [$kinds[0], $body[$kinds[0]]];
+        $request->attributes->set(CreateIdSubscriber::MACHINE, $machine);
 
         $connection = $this->entityManager->getConnection();
         $this->entityManager->beginTransaction();
@@ -77,7 +91,11 @@ final class ChangesController extends AbstractController
                 'SELECT id FROM kimai2_users WHERE id = ? FOR UPDATE',
                 [$user->getId()]
             );
-            $response = $this->create($request, $user, $id, $create);
+            $response = match ($kind) {
+                'create' => $this->create($request, $user, $id, $machine, $fields),
+                'delete' => $this->delete($request, $user, $fields),
+                default => $this->change($request, $user, $id, $machine, $kind, $fields),
+            };
             if ($response->isSuccessful()) {
                 $this->entityManager->flush();
                 $this->entityManager->commit();
@@ -93,7 +111,7 @@ final class ChangesController extends AbstractController
     }
 
     /** @param array<string, mixed> $fields */
-    private function create(Request $request, User $user, string $id, array $fields): Response
+    private function create(Request $request, User $user, string $id, string $machine, array $fields): Response
     {
         $existing = $this->entityManager->getConnection()->fetchOne(
             'SELECT t.id FROM kimai2_timesheet t
@@ -125,7 +143,7 @@ final class ChangesController extends AbstractController
             }
             foreach ($this->timesheets->getActiveEntries($user) as $active) {
                 if ($active->getBegin() <= $begin) {
-                    $this->end($active, $begin);
+                    $this->end($active, $begin, $machine);
                 }
             }
             if ($later !== null) {
@@ -142,16 +160,117 @@ final class ChangesController extends AbstractController
     }
 
     /**
+     * An update or a stop of one of the user's entries. Both record their id on
+     * the entry, and an end they set; a stop applies only while the entry's end is
+     * still the one the queue read (`endWas`), since it was decided from that.
+     *
+     * @param array<string, mixed> $fields
+     */
+    private function change(Request $request, User $user, string $id, string $machine, string $kind, array $fields): Response
+    {
+        $timesheet = $this->ownTimesheet($user, $fields['timesheet'] ?? null);
+        if ($timesheet === null) {
+            return $this->problem(404, 'Not found');
+        }
+        $path = '/api/timesheets/' . $timesheet->getId();
+        $applied = json_decode($timesheet->getMetaField(MetaFieldSubscriber::CHANGES)?->getValue() ?? '[]', true);
+        $applied = \is_array($applied) ? $applied : [];
+        if (\in_array($id, $applied, true)) {
+            return $this->passOn($request, 'GET', $path, null, 'no');
+        }
+        unset($fields['timesheet']);
+        if ($kind === 'stop') {
+            if (!\array_key_exists('endWas', $fields) || !\array_key_exists('end', $fields)) {
+                return $this->problem(400, 'A stop needs an end and the end it read.');
+            }
+            // Kimai's request decoder hands a JSON null on as empty text.
+            $wasRunning = $fields['endWas'] === null || $fields['endWas'] === '';
+            $was = $wasRunning ? null : $this->instant($fields['endWas'], $user);
+            if (!$wasRunning && $was === null) {
+                return $this->problem(400, 'The end a stop read is not a time.');
+            }
+            $current = $timesheet->getEnd();
+            $same = $current === null || $was === null
+                ? $current === null && $was === null
+                : $current->getTimestamp() === $was->getTimestamp();
+            if (!$same) {
+                return $this->passOn($request, 'GET', $path, null, 'conflict');
+            }
+            $fields = ['end' => $fields['end']];
+        }
+        if (\array_key_exists('end', $fields)) {
+            $clears = $fields['end'] === null || $fields['end'] === '';
+            $end = $clears ? null : $this->instant($fields['end'], $user);
+            if (!$clears && $end === null) {
+                return $this->problem(400, 'The end is not a time.');
+            }
+            CreateIdSubscriber::setField(
+                $timesheet,
+                MetaFieldSubscriber::END,
+                $end === null ? null : CreateIdSubscriber::endRecord($machine, $end)
+            );
+            CreateIdSubscriber::setField($timesheet, MetaFieldSubscriber::PRESENCE, null);
+        }
+        $applied[] = $id;
+        CreateIdSubscriber::setField(
+            $timesheet,
+            MetaFieldSubscriber::CHANGES,
+            json_encode(\array_slice($applied, -self::KEPT_CHANGES), \JSON_THROW_ON_ERROR)
+        );
+
+        // Kimai's own PATCH checks the right to edit (an invoiced entry is
+        // refused) and validates; refused, the transaction is rolled back with it.
+        return $this->passOn($request, 'PATCH', $path, $fields, 'yes');
+    }
+
+    /**
+     * A delete. An entry that is gone counts as deleted before: whoever deleted
+     * it, the user's change has nothing left to do.
+     *
+     * @param array<string, mixed> $fields
+     */
+    private function delete(Request $request, User $user, array $fields): Response
+    {
+        $timesheet = $this->ownTimesheet($user, $fields['timesheet'] ?? null);
+        if ($timesheet === null) {
+            $id = self::entryId($fields['timesheet'] ?? null);
+            if ($id === null || $this->timesheets->find($id) !== null) {
+                return $this->problem(404, 'Not found');
+            }
+
+            return new Response('', 204, [self::APPLIED => 'no']);
+        }
+
+        return $this->passOn($request, 'DELETE', '/api/timesheets/' . $timesheet->getId(), null, 'yes');
+    }
+
+    /**
+     * One of the user's own entries, loaded after the lock. Kimai's request
+     * decoder hands numbers on as text, ready for its forms.
+     */
+    private function ownTimesheet(User $user, mixed $id): ?Timesheet
+    {
+        $id = self::entryId($id);
+        if ($id === null) {
+            return null;
+        }
+        $timesheet = $this->timesheets->find($id);
+
+        return $timesheet !== null && $timesheet->getUser()?->getId() === $user->getId() ? $timesheet : null;
+    }
+
+    /**
      * Ends a running entry at `$end` without validation, as Kimai's own stop of
      * running entries does, so a hidden project or a budget can't refuse a switch.
      * What was shared on it described the timer while it ran, so it goes.
      */
-    private function end(Timesheet $timesheet, \DateTimeInterface $end): void
+    private function end(Timesheet $timesheet, \DateTimeInterface $end, string $machine): void
     {
         $end = \DateTime::createFromInterface($end);
         $end->setTimezone($timesheet->getBegin()->getTimezone());
         $timesheet->setEnd($end);
-        $timesheet->getMetaField(MetaFieldSubscriber::PRESENCE)?->setValue(null);
+        CreateIdSubscriber::setField($timesheet, MetaFieldSubscriber::PRESENCE, null);
+        CreateIdSubscriber::setField($timesheet, MetaFieldSubscriber::END, CreateIdSubscriber::endRecord($machine, $end));
         $this->service->updateTimesheet($timesheet);
     }
 
@@ -209,6 +328,13 @@ final class ChangesController extends AbstractController
         }
 
         return $response;
+    }
+
+    private static function entryId(mixed $id): ?int
+    {
+        $id = filter_var($id, \FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+
+        return $id === false ? null : $id;
     }
 
     private function problem(int $status, string $message): Response

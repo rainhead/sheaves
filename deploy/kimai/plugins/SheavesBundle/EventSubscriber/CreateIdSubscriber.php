@@ -2,6 +2,7 @@
 
 namespace KimaiPlugin\SheavesBundle\EventSubscriber;
 
+use App\Entity\Timesheet;
 use App\Entity\TimesheetMeta;
 use App\Event\TimesheetCreatePreEvent;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
@@ -25,6 +26,9 @@ final class CreateIdSubscriber implements EventSubscriberInterface
     /** Where `ChangesController` leaves the id of a create sent in its body. */
     public const ATTRIBUTE = '_sheaves_create_id';
 
+    /** Where `ChangesController` leaves the id of the machine that sent it. */
+    public const MACHINE = '_sheaves_machine';
+
     /** A UUID, as Sheaves makes them. */
     public const PATTERN = '/^[0-9a-fA-F-]{32,36}$/';
 
@@ -44,25 +48,46 @@ final class CreateIdSubscriber implements EventSubscriberInterface
         // another, custom fields included. A create id it didn't come with would
         // let Sheaves take it for an entry of its own, and the copied presence
         // describes a timer that has stopped. A new timesheet carries neither.
-        foreach ([MetaFieldSubscriber::CREATE_ID, MetaFieldSubscriber::PRESENCE] as $name) {
+        foreach ([MetaFieldSubscriber::CREATE_ID, MetaFieldSubscriber::PRESENCE,
+                  MetaFieldSubscriber::CHANGES, MetaFieldSubscriber::END] as $name) {
             $timesheet->getMetaField($name)?->setValue(null);
         }
         // From the changes endpoint, which carries it in the body, or from the
         // header Sheaves sends with Kimai's own create.
         $main = $this->requests->getMainRequest();
+        // A create from the changes endpoint saved with an end, sent or because a
+        // later timer won, records which machine set it.
+        $machine = $main?->attributes->get(self::MACHINE);
+        if (\is_string($machine) && $timesheet->getEnd() !== null) {
+            self::setField($timesheet, MetaFieldSubscriber::END, self::endRecord($machine, $timesheet->getEnd()));
+        }
         $id = $main?->attributes->get(self::ATTRIBUTE) ?? $main?->headers->get(self::HEADER);
         // Sheaves sends a UUID. Anything else is left alone rather than stored.
         if (!\is_string($id) || preg_match(self::PATTERN, $id) !== 1) {
             return;
         }
-        $field = $timesheet->getMetaField(MetaFieldSubscriber::CREATE_ID);
+        self::setField($timesheet, MetaFieldSubscriber::CREATE_ID, strtolower($id));
+    }
+
+    /** Sets one of Sheaves' fields on `$timesheet`, making it if it isn't there. */
+    public static function setField(Timesheet $timesheet, string $name, ?string $value): void
+    {
+        $field = $timesheet->getMetaField($name);
         if ($field === null) {
             $field = (new TimesheetMeta())
-                ->setName(MetaFieldSubscriber::CREATE_ID)
+                ->setName($name)
                 ->setType(HiddenType::class)
                 ->setIsVisible(true);
             $timesheet->setMetaField($field);
         }
-        $field->setValue(strtolower($id));
+        $field->setValue($value);
+    }
+
+    /** What `sheaves_end` holds: the machine, and the end as an instant in UTC. */
+    public static function endRecord(string $machine, \DateTimeInterface $end): string
+    {
+        $utc = \DateTimeImmutable::createFromInterface($end)->setTimezone(new \DateTimeZone('UTC'));
+
+        return json_encode(['machine' => $machine, 'end' => $utc->format('Y-m-d\TH:i:s\Z')], \JSON_THROW_ON_ERROR);
     }
 }
