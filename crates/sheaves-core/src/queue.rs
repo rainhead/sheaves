@@ -182,7 +182,7 @@ impl Queued {
 enum Created {
     /// The entry it made, or found from an earlier attempt, and a change that must
     /// follow it.
-    Landed(Timesheet, Option<Mutation>),
+    Landed(Box<Timesheet>, Option<Mutation>),
     /// Deleted by the user before it was sent: nothing was posted, and the delete
     /// and any other change to it go too.
     Withdrawn,
@@ -598,7 +598,7 @@ impl MutationQueue {
                     }),
                     _ => None,
                 };
-                return Ok(Created::Landed(timesheet, follow_up));
+                return Ok(Created::Landed(Box::new(timesheet), follow_up));
             }
         }
 
@@ -680,7 +680,7 @@ impl MutationQueue {
         if let Some(end) = post_end {
             self.remember_end(timesheet.id, end);
         }
-        Ok(Created::Landed(timesheet, None))
+        Ok(Created::Landed(Box::new(timesheet), None))
     }
 
     /// The entry a create sent before saved, found by the id it carried. It is
