@@ -89,6 +89,13 @@ deploy/kimai/kimai check-dump kimai.sql   # loads it into a throwaway MySQL and 
 
 A dump holds the API tokens in plain text, so keep it private.
 
+## Security fixes
+
+The image installs Debian's security fixes when it is built. To pick up ones
+published since, rebuild without Docker's cache and restart:
+`kimai build --no-cache`, then `kimai up`. Fixes to Kimai's own PHP libraries
+come with Kimai's releases; see below.
+
 ## Upgrading
 
 1. Pick a release from [Kimai's releases](https://github.com/kimai/kimai/releases)
