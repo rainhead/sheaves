@@ -60,6 +60,11 @@ impl TrackedEntry {
         self.target()
     }
 
+    /// Which problem the row has, as a tooltip says it; `None` for a sound row.
+    pub fn warning_text(&self) -> Option<String> {
+        self.warning().map(str::to_string)
+    }
+
     /// Where to fix the row in Kimai's web pages: the edit form of the run to
     /// fix, on the server the user signed in to. `None` when the row needs no fix
     /// or the run hasn't reached Kimai yet.

@@ -527,6 +527,17 @@ impl Shell {
                     },
                 );
             }
+            Action::FixInKimai(entry) => {
+                let latest = self.latest.borrow();
+                let address = latest
+                    .state
+                    .account
+                    .as_ref()
+                    .and_then(|account| entry.fix_address(&account.server));
+                if let Some(address) = address {
+                    window::open_address(&self.window.window, &address);
+                }
+            }
             Action::ShiftDay(days) => {
                 glib::spawn_future_local(async move { tracker.shift_day(days).await });
             }

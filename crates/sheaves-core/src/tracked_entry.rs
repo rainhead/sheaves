@@ -154,6 +154,17 @@ impl TrackedEntry {
         }
     }
 
+    /// What is wrong with the row, in words for a tooltip, or `None` when nothing
+    /// is. Both shells show it as it is.
+    pub fn warning(&self) -> Option<&'static str> {
+        match (self.overlaps, self.ran_over_a_day) {
+            (false, false) => None,
+            (true, false) => Some("Overlaps another timer"),
+            (false, true) => Some("Ran longer than a day"),
+            (true, true) => Some("Overlaps another timer and ran longer than a day"),
+        }
+    }
+
     /// The address of the edit form, in Kimai's web pages, for the run to fix:
     /// `{server}/en/timesheet/{id}/edit`. `server` is the address the user signed
     /// in with. `None` when nothing needs fixing, or when the run has no Kimai id
@@ -731,6 +742,24 @@ mod tests {
             );
             assert!(found[0].ran_over_a_day);
             assert_eq!(found[0].run_to_fix, Some(EntryId::Server(2)));
+        }
+
+        #[test]
+        fn the_warning_says_which_problem() {
+            let overlapping = build(&[run(1, 0.0, 60.0), run(2, 30.0, 90.0)], &[], 120.0);
+            assert_eq!(overlapping[0].warning(), Some("Overlaps another timer"));
+            let long = build(&[run(1, 0.0, 26.0 * 60.0)], &[], 30.0 * 60.0);
+            assert_eq!(long[0].warning(), Some("Ran longer than a day"));
+            let both = build(
+                &[run(1, 0.0, 26.0 * 60.0), run(2, 60.0, 90.0)],
+                &[],
+                30.0 * 60.0,
+            );
+            assert_eq!(
+                both[0].warning(),
+                Some("Overlaps another timer and ran longer than a day")
+            );
+            assert_eq!(build(&[run(1, 0.0, 60.0)], &[], 120.0)[0].warning(), None);
         }
 
         #[test]
