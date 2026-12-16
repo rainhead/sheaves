@@ -21,7 +21,8 @@ struct StatusItemIconTests {
             spentDate: .today(), bankedHours: 0.5, isRunning: running,
             timerStartedAt: running ? Date() : nil, isLocked: false, isBillable: true,
             isPending: false, updatedAt: Date(), runs: [.server(1)], overlaps: false,
-            ranOverADay: false
+            ranOverADay: false,
+            runToFix: nil
         )
     }
 

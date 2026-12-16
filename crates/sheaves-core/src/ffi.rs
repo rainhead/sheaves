@@ -59,6 +59,13 @@ impl TrackedEntry {
     pub fn timer_target(&self) -> TimerTarget {
         self.target()
     }
+
+    /// Where to fix the row in Kimai's web pages: the edit form of the run to
+    /// fix, on the server the user signed in to. `None` when the row needs no fix
+    /// or the run hasn't reached Kimai yet.
+    pub fn fix_in_kimai_address(&self, server: String) -> Option<String> {
+        self.fix_address(&server)
+    }
 }
 
 #[uniffi::export]
