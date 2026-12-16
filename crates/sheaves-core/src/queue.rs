@@ -686,6 +686,11 @@ impl MutationQueue {
                     return Ok(());
                 }
                 Ok((_, Outcome::Now)) => return Ok(()),
+                // Deleted since it was read: nothing is left to stop.
+                Err(ServerError::NotFound) => {
+                    log::info!("not stopping entry {}: it was deleted", stop.timesheet);
+                    return Ok(());
+                }
                 Err(error) => return landed::<()>(Err(error)),
             }
         }

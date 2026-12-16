@@ -529,6 +529,30 @@ mod stops {
         assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(20.0)));
     }
 
+    /// The stop was decided and sent, but the server was briefly unavailable; by
+    /// the retry the entry had been deleted elsewhere. Nothing is left to stop,
+    /// so the stop is done, not reported as a change the server refused.
+    #[tokio::test]
+    async fn a_stop_whose_entry_was_deleted_before_the_retry_is_done() {
+        let harness = Harness::new();
+        let id = harness.insert(&website_development(), at(0.0), None);
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Server(id),
+            stopped_at: at(45.0),
+        });
+        harness
+            .fake
+            .fault(Method::Post, "sheaves/changes", FaultKind::Refuse(503), 1);
+        let first = harness.drain().await;
+        assert!(first.stopped_with.is_some());
+        harness.client.delete_timesheet(id).await.unwrap();
+
+        let second = harness.drain().await;
+
+        assert!(harness.queue.is_empty());
+        assert!(second.discarded.is_empty());
+    }
+
     /// As above, but the first attempt at the stop is turned away before the
     /// server applies it (the token was refused for a while). The entry still
     /// holds the end the create was posted with, which this queue wrote, so the
