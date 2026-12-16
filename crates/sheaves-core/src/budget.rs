@@ -1,8 +1,6 @@
-//! Project budgets, from Harvest's budget report.
+//! Project budgets, and how much of each is spent.
 
 use serde::{Deserialize, Deserializer, Serialize};
-
-use crate::models::PaginatedItem;
 
 /// What a project's budget is measured in, per Harvest's `budget_by`.
 ///
@@ -182,10 +180,6 @@ impl ProjectBudget {
             BudgetFigure::Hours(amount)
         }
     }
-}
-
-impl PaginatedItem for ProjectBudget {
-    const PAGE_KEY: &'static str = "results";
 }
 
 #[cfg(test)]

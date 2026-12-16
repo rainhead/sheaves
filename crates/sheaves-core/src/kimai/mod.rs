@@ -8,8 +8,9 @@ mod client;
 mod models;
 
 pub use client::{
-    KimaiClient, KimaiCredentials, NewTimesheet, ServerError, TimesheetQuery, TimesheetUpdate,
+    Credentials, KimaiClient, NewTimesheet, ServerError, TimesheetQuery, TimesheetUpdate,
 };
+pub(crate) use models::parse_time;
 pub use models::{
     Activity, Customer, EntryRef, MetaField, Preference, Project, Timesheet, TimesheetConfig, User,
     timer_targets,

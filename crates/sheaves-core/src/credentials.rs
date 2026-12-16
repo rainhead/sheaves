@@ -1,9 +1,9 @@
-//! Where the Harvest token is kept. Each shell provides the store: the Keychain on
+//! Where the Kimai token is kept. Each shell provides the store: the Keychain on
 //! a Mac, the Secret Service keyring on GNOME.
 
 use std::sync::Mutex;
 
-use crate::client::Credentials;
+use crate::kimai::Credentials;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum CredentialError {

@@ -34,7 +34,7 @@ impl CalendarDate {
         }
     }
 
-    fn civil(self) -> Date {
+    pub(crate) fn civil(self) -> Date {
         Date::new(self.year, self.month, self.day).expect("a CalendarDate is always a real day")
     }
 

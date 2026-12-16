@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 use super::*;
 use crate::calendar_date::Weekday;
-use crate::client::Method;
 use crate::test_support::{Scripted, StubTransport};
+use crate::transport::Method;
 
 const USER_ME: &str = include_str!("fixtures/user_me.json");
 const CONFIG: &str = include_str!("fixtures/config_timesheet.json");
@@ -24,8 +24,8 @@ const VALIDATION_ERROR: &str = include_str!("fixtures/validation_error.json");
 
 const SERVER: &str = "https://kimai.example:8447";
 
-fn credentials() -> KimaiCredentials {
-    KimaiCredentials::new(SERVER, "sekrit")
+fn credentials() -> Credentials {
+    Credentials::new(SERVER, "sekrit")
 }
 
 fn client(transport: &Arc<StubTransport>) -> KimaiClient {
@@ -41,11 +41,11 @@ mod credentials_and_urls {
 
     #[test]
     fn trims_both_values() {
-        let credentials = KimaiCredentials::new("  https://k.example \n", " tok\t");
+        let credentials = Credentials::new("  https://k.example \n", " tok\t");
         assert_eq!(credentials.server, "https://k.example");
         assert_eq!(credentials.token, "tok");
         assert!(credentials.is_complete());
-        assert!(!KimaiCredentials::new("https://k.example", " ").is_complete());
+        assert!(!Credentials::new("https://k.example", " ").is_complete());
     }
 
     #[test]
@@ -55,11 +55,11 @@ mod credentials_and_urls {
             "https://k.example:8447/",
             "https://k.example:8447//",
         ] {
-            let base = KimaiCredentials::new(server, "t").api_base().unwrap();
+            let base = Credentials::new(server, "t").api_base().unwrap();
             assert_eq!(base.as_str(), "https://k.example:8447/api/");
         }
         // A server kept under a path stays under it.
-        let base = KimaiCredentials::new("https://k.example/kimai/", "t")
+        let base = Credentials::new("https://k.example/kimai/", "t")
             .api_base()
             .unwrap();
         assert_eq!(base.as_str(), "https://k.example/kimai/api/");
@@ -69,7 +69,7 @@ mod credentials_and_urls {
     fn api_base_refuses_what_is_not_a_web_address() {
         for server in ["kimai", "ftp://k.example", "mailto:a@b.example"] {
             assert_eq!(
-                KimaiCredentials::new(server, "t").api_base(),
+                Credentials::new(server, "t").api_base(),
                 Err(ServerError::BadAddress),
                 "{server}"
             );
@@ -111,11 +111,7 @@ mod credentials_and_urls {
     #[tokio::test]
     async fn a_bad_address_is_reported_before_any_request() {
         let transport = StubTransport::body("{}");
-        let client = KimaiClient::new(
-            Some(KimaiCredentials::new("kimai", "t")),
-            transport.clone(),
-            0.0,
-        );
+        let client = KimaiClient::new(Some(Credentials::new("kimai", "t")), transport.clone(), 0.0);
         assert_eq!(client.current_user().await, Err(ServerError::BadAddress));
         assert_eq!(transport.request_count(), 0);
     }
@@ -275,19 +271,19 @@ mod fixtures_decode {
         for (index, path) in ["customers", "projects", "activities"].iter().enumerate() {
             let url = transport.request(index).url;
             assert_eq!(url.path(), format!("/api/{path}"));
-            assert_eq!(url.query(), Some("visible=1"));
+            assert_eq!(url.query(), Some("visible=3"));
         }
     }
 
+    /// Old entries name hidden projects, so the lists keep them; only the targets
+    /// a timer can start on leave them out.
     #[tokio::test]
-    async fn hidden_records_are_dropped_even_if_the_server_sends_them() {
+    async fn hidden_records_are_listed_but_offer_no_targets() {
         let transport = StubTransport::new(vec![
+            Scripted::ok(r#"[{"id":1,"name":"A","visible":true}]"#),
             Scripted::ok(
-                r#"[{"id":1,"name":"A","visible":true},{"id":2,"name":"B","visible":false}]"#,
-            ),
-            Scripted::ok(
-                r#"[{"id":1,"name":"P","customer":1,"visible":false},
-                    {"id":2,"name":"Q","customer":1}]"#,
+                r#"[{"id":1,"name":"P","customer":1,"visible":false,"globalActivities":true},
+                    {"id":2,"name":"Q","customer":1,"globalActivities":true}]"#,
             ),
             Scripted::ok(
                 r#"[{"id":1,"name":"X","project":null,"visible":false},
@@ -296,11 +292,13 @@ mod fixtures_decode {
         ]);
         let client = client(&transport);
         let customers = client.customers().await.unwrap();
-        assert_eq!(customers.iter().map(|c| c.id).collect::<Vec<_>>(), [1]);
         let projects = client.projects().await.unwrap();
-        assert_eq!(projects.iter().map(|p| p.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(projects.iter().map(|p| p.id).collect::<Vec<_>>(), [1, 2]);
         let activities = client.activities().await.unwrap();
-        assert_eq!(activities.iter().map(|a| a.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(activities.iter().map(|a| a.id).collect::<Vec<_>>(), [1, 2]);
+        let targets = timer_targets(&customers, &projects, &activities);
+        let pairs: Vec<(i64, i64)> = targets.iter().map(|t| (t.project.id, t.task.id)).collect();
+        assert_eq!(pairs, [(2, 2)]);
     }
 
     #[test]
@@ -630,6 +628,7 @@ mod writing_timesheets {
                 end: Some(at("2026-12-15T21:15:00Z")),
                 description: Some("Planning call"),
                 create_id: Some(id),
+                tags: &[],
             })
             .await
             .unwrap();
@@ -669,6 +668,7 @@ mod writing_timesheets {
                 end: None,
                 description: None,
                 create_id: None,
+                tags: &[],
             })
             .await
             .unwrap();
@@ -960,6 +960,7 @@ mod errors_and_retries {
                 end: None,
                 description: None,
                 create_id: Some(Uuid::nil()),
+                tags: &[],
             })
             .await
             .unwrap_err();
@@ -981,6 +982,7 @@ mod errors_and_retries {
                 end: None,
                 description: None,
                 create_id: None,
+                tags: &[],
             })
             .await
             .unwrap();

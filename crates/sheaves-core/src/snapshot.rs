@@ -6,9 +6,9 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::budget::ProjectBudget;
-use crate::models::{HarvestCompany, HarvestUser};
 use crate::persistence;
-use crate::tracked_entry::{TimerTarget, TrackedEntry};
+use crate::tracked_entry::{Run, TimerTarget};
+use crate::tracker::Account;
 
 /// Everything the UI needs to draw itself before the first network reply arrives.
 ///
@@ -20,10 +20,9 @@ use crate::tracked_entry::{TimerTarget, TrackedEntry};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CachedSnapshot {
-    pub user: Option<HarvestUser>,
-    pub company: Option<HarvestCompany>,
+    pub account: Option<Account>,
     pub targets: Vec<TimerTarget>,
-    pub entries: Vec<TrackedEntry>,
+    pub runs: Vec<Run>,
     /// Most recently used target ids, newest first. Drives the picker's default
     /// order.
     pub recent_target_ids: Vec<String>,
@@ -85,7 +84,7 @@ mod tests {
             &path,
             r#"{
               "targets": [],
-              "entries": [],
+              "runs": [],
               "recent_target_ids": ["1:10"],
               "frequent_target_ids": [],
               "saved_at": "2026-08-29T12:00:00Z"

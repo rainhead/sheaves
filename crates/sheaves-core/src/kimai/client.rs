@@ -13,21 +13,21 @@ use uuid::Uuid;
 
 use super::CREATE_ID_HEADER;
 use super::models::{Activity, Customer, Project, Timesheet, TimesheetConfig, User, format_time};
-use crate::client::{HarvestError, Method, Request, Response, Transport, USER_AGENT, retry_after};
 use crate::models::decode_described;
+use crate::transport::{Method, Request, Response, Transport, USER_AGENT, retry_after};
 
 /// The address of a Kimai server and an API token for one user on it.
 ///
 /// The address is the server's base, such as `https://hostess.tail5d2e45.ts.net:8447`,
 /// with or without a trailing slash; the API lives under `<server>/api/`. Create a
 /// token in Kimai under the user's profile, API.
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
-pub struct KimaiCredentials {
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, serde::Deserialize, uniffi::Record)]
+pub struct Credentials {
     pub server: String,
     pub token: String,
 }
 
-impl KimaiCredentials {
+impl Credentials {
     /// Trims whitespace pasted around either value.
     pub fn new(server: impl AsRef<str>, token: impl AsRef<str>) -> Self {
         Self {
@@ -52,9 +52,9 @@ impl KimaiCredentials {
 }
 
 /// Never prints the token, so credentials can appear in a log line safely.
-impl fmt::Debug for KimaiCredentials {
+impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KimaiCredentials")
+        f.debug_struct("Credentials")
             .field("server", &self.server)
             .field("token", &"…")
             .finish()
@@ -119,16 +119,6 @@ impl ServerError {
             | ServerError::Decoding { .. } => false,
         }
     }
-
-    /// A transport reports its failures in the Harvest client's vocabulary, which
-    /// it shares; only these three can come from one.
-    fn from_transport(error: HarvestError) -> Self {
-        match error {
-            HarvestError::Network { reason } => ServerError::Network { reason },
-            HarvestError::Unauthorized => ServerError::Unauthorized,
-            _ => ServerError::InvalidResponse,
-        }
-    }
 }
 
 /// An entry to create. Leave `end` empty to start the timer running.
@@ -143,6 +133,9 @@ pub struct NewTimesheet<'a> {
     /// on the entry in the same transaction, so a create whose answer was lost can
     /// be found again.
     pub create_id: Option<Uuid>,
+    /// Names of tags to attach, which must exist already: Kimai's API attaches
+    /// tags but doesn't create them. See [`KimaiClient::ensure_tag`].
+    pub tags: &'a [&'a str],
 }
 
 /// The fields of an entry an update may change. `None` leaves a field alone.
@@ -186,14 +179,14 @@ const MAX_RETRY_WAIT: f64 = 60.0;
 /// a 5xx, because the server may have saved the entry before failing.
 pub struct KimaiClient {
     transport: Arc<dyn Transport>,
-    credentials: Mutex<Option<KimaiCredentials>>,
+    credentials: Mutex<Option<Credentials>>,
     /// Scales the wait between retries. Tests set it to zero; nothing else should.
     backoff_scale: f64,
 }
 
 impl KimaiClient {
     pub fn new(
-        credentials: Option<KimaiCredentials>,
+        credentials: Option<Credentials>,
         transport: Arc<dyn Transport>,
         backoff_scale: f64,
     ) -> Self {
@@ -204,7 +197,7 @@ impl KimaiClient {
         }
     }
 
-    pub fn set_credentials(&self, credentials: Option<KimaiCredentials>) {
+    pub fn set_credentials(&self, credentials: Option<Credentials>) {
         *self.credentials.lock().unwrap() = credentials;
     }
 
@@ -213,12 +206,12 @@ impl KimaiClient {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(KimaiCredentials::is_complete)
+            .is_some_and(Credentials::is_complete)
     }
 
     /// What is installed now, so a caller trying out new credentials can put these
     /// back.
-    pub fn installed_credentials(&self) -> Option<KimaiCredentials> {
+    pub fn installed_credentials(&self) -> Option<Credentials> {
         self.credentials.lock().unwrap().clone()
     }
 
@@ -234,28 +227,22 @@ impl KimaiClient {
 
     // MARK: What a timer can run against
 
-    /// Visible customers. The server lists every record when no page is asked for.
+    /// Every customer, hidden ones included, since old entries name them. The
+    /// server lists every record when no page is asked for.
     pub async fn customers(&self) -> Result<Vec<Customer>, ServerError> {
-        let all: Vec<Customer> = self.get("customers", &visible_only()).await?;
-        Ok(all
-            .into_iter()
-            .filter(|customer| customer.visible)
-            .collect())
+        self.get("customers", &visible_or_not()).await
     }
 
-    /// Visible projects.
+    /// Every project, hidden ones included. [`timer_targets`](super::timer_targets)
+    /// offers only the visible ones.
     pub async fn projects(&self) -> Result<Vec<Project>, ServerError> {
-        let all: Vec<Project> = self.get("projects", &visible_only()).await?;
-        Ok(all.into_iter().filter(|project| project.visible).collect())
+        self.get("projects", &visible_or_not()).await
     }
 
-    /// Visible activities, those of one project and the global ones.
+    /// Every activity, hidden ones included: those of one project and the global
+    /// ones.
     pub async fn activities(&self) -> Result<Vec<Activity>, ServerError> {
-        let all: Vec<Activity> = self.get("activities", &visible_only()).await?;
-        Ok(all
-            .into_iter()
-            .filter(|activity| activity.visible)
-            .collect())
+        self.get("activities", &visible_or_not()).await
     }
 
     // MARK: Timesheets
@@ -330,6 +317,9 @@ impl KimaiClient {
         if let Some(description) = new.description {
             body.insert("description".into(), description.into());
         }
+        if !new.tags.is_empty() {
+            body.insert("tags".into(), new.tags.join(",").into());
+        }
         let mut request = self.json_request("timesheets", Method::Post, &body)?;
         if let Some(id) = new.create_id {
             request
@@ -392,6 +382,18 @@ impl KimaiClient {
         decode(&response.body, &path)
     }
 
+    /// Makes sure tag `name` exists, so entries can carry it. Kimai refuses to
+    /// create a tag whose name is taken, with 400, and lists no hidden tags, so a
+    /// refusal is read as the tag being there already.
+    pub async fn ensure_tag(&self, name: &str) -> Result<(), ServerError> {
+        let body = serde_json::json!({ "name": name, "visible": true });
+        let request = self.json_request("tags", Method::Post, &body)?;
+        match self.perform(request).await {
+            Ok(_) | Err(ServerError::Rejected { status: 400, .. }) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     // MARK: Request plumbing
 
     async fn get<T: DeserializeOwned>(
@@ -432,7 +434,7 @@ impl KimaiClient {
             .lock()
             .unwrap()
             .clone()
-            .filter(KimaiCredentials::is_complete)
+            .filter(Credentials::is_complete)
             .ok_or(ServerError::NotConfigured)?;
         let mut url = credentials
             .api_base()?
@@ -460,11 +462,7 @@ impl KimaiClient {
     async fn perform(&self, request: Request) -> Result<Response, ServerError> {
         let mut attempt = 0;
         loop {
-            let response = self
-                .transport
-                .send(request.clone())
-                .await
-                .map_err(ServerError::from_transport)?;
+            let response = self.transport.send(request.clone()).await?;
             match response.status {
                 200..=299 => return Ok(response),
                 401 => return Err(ServerError::Unauthorized),
@@ -506,8 +504,9 @@ impl KimaiClient {
     }
 }
 
-fn visible_only() -> [(&'static str, String); 1] {
-    [("visible", "1".to_string())]
+/// Kimai's `visible` filter: 1 lists visible records, 2 hidden ones, 3 both.
+fn visible_or_not() -> [(&'static str, String); 1] {
+    [("visible", "3".to_string())]
 }
 
 /// `2026-12-15T00:00:00`: what the list's `begin` and `end` parameters take. Whole

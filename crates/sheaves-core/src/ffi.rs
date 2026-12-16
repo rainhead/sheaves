@@ -29,18 +29,18 @@ use crate::absence::{
 };
 use crate::budget::{BudgetFigure, ProjectBudget};
 use crate::calendar_date::{CalendarDate, Weekday};
-use crate::client::{Credentials, HarvestClient, HttpTransport, Transport};
 use crate::clock::{Clock, SystemClock};
 use crate::credentials::CredentialStore;
-use crate::demo::DemoTransport;
 use crate::hours::{HoursEdit, HoursFormat, parse_hours};
-use crate::models::{HarvestUser, Reference};
+use crate::kimai::{Credentials, KimaiClient};
+use crate::models::Reference;
 use crate::peers::{Peers, Presence, machine_id_in};
 use crate::queue::MutationQueue;
 use crate::snapshot::SnapshotStore;
 use crate::sync_status::{SyncStatus, SyncTone};
 use crate::tracked_entry::{EntryId, ProjectTargets, TimerTarget, TrackedEntry};
 use crate::tracker::{Activity, ConnectError, Connection, PowerState, TimeTracker, TrackerState};
+use crate::transport::{HttpTransport, Transport};
 
 // MARK: Methods on records
 //
@@ -61,16 +61,9 @@ impl TrackedEntry {
 
 #[uniffi::export]
 impl EntryId {
-    /// Harvest's id, or `None` for an entry Harvest has not heard of yet.
+    /// The server's id, or `None` for an entry the server has not heard of yet.
     pub fn harvest_id(&self) -> Option<i64> {
         self.server_id()
-    }
-}
-
-#[uniffi::export]
-impl HarvestUser {
-    pub fn display_name(&self) -> String {
-        self.name()
     }
 }
 
@@ -393,7 +386,7 @@ pub trait PowerProbe: Send + Sync {
 pub enum ConnectFailure {
     /// Changes made under a different account or user are still queued. See
     /// [`ConnectError::UnsentChangesBelongElsewhere`].
-    #[error("{count} unsent change{} made under a different Harvest account.", if *.count == 1 { " was" } else { "s were" })]
+    #[error("{count} unsent change{} made under a different Kimai account.", if *.count == 1 { " was" } else { "s were" })]
     UnsentChangesBelongElsewhere { count: u32 },
     /// Anything else, described for a person.
     #[error("{message}")]
@@ -446,8 +439,8 @@ impl Tracker {
 impl Tracker {
     /// A tracker keeping its files in `data_directory`, which it creates.
     ///
-    /// With `demo`, it talks to the made-up account in [`crate::demo`] instead of
-    /// Harvest, and keeps its files in a temporary folder of its own.
+    /// With `demo`, it talks to the made-up account in [`crate::demo`] instead of a
+    /// server, and keeps its files in a temporary folder of its own.
     #[uniffi::constructor]
     pub fn new(
         data_directory: String,
@@ -467,18 +460,19 @@ impl Tracker {
             PathBuf::from(data_directory)
         };
         let (transport, installed): (Arc<dyn Transport>, _) = if demo {
-            (Arc::new(DemoTransport), Some(Credentials::new("0", "demo")))
+            (crate::demo::server(), Some(crate::demo::credentials()))
         } else {
             (Arc::new(HttpTransport::new()), None)
         };
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let tracker = TimeTracker::new(
-            HarvestClient::new(installed, transport, 1.0),
+            KimaiClient::new(installed, transport, 1.0),
             credentials,
-            // Named apart from the Swift core's files in the same folder, which this
-            // never reads or overwrites.
-            SnapshotStore::new(directory.join("cache.json")),
-            MutationQueue::open(directory.join("queue.json"), clock.clone()),
+            // Named apart from the Harvest era's files in the same folder, which
+            // name Harvest's ids: read as Kimai's, they would name the wrong
+            // entries. This never reads or overwrites them.
+            SnapshotStore::new(directory.join("kimai-cache.json")),
+            MutationQueue::open(directory.join("kimai-queue.json"), clock.clone()),
             clock,
         );
         let notice = if demo {

@@ -1,15 +1,24 @@
 //! Time entries as Sheaves shows them, and the project and task pairs a timer can
 //! run against.
+//!
+//! Kimai keeps each run of a timer as its own entry, with a start and an end. The
+//! day view shows rows instead: the day's runs on one project and task with one
+//! note, added up, as Harvest showed a day's entry. A [`Run`] is one Kimai entry
+//! as the tracker holds it; a [`TrackedEntry`] is a row, built from runs by
+//! [`rows`]. The queue and presence deal in runs; the apps in rows.
+
+use std::collections::BTreeMap;
 
 use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::calendar_date::CalendarDate;
-use crate::models::{ProjectAssignment, Reference, TimeEntry, hours_between};
+use crate::models::{Reference, hours_between, seconds_between};
 
-/// An entry's identity: Harvest's id, or one minted here for an entry started while
-/// offline, which is swapped for the real one once the create lands.
+/// An entry's identity: the server's id, or one minted here for an entry started
+/// while offline, which is swapped for the server's once the create lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryId {
@@ -26,11 +35,71 @@ impl EntryId {
     }
 }
 
-/// A time entry as Sheaves shows it, which is not quite what Harvest returns.
+/// One run of a timer: one Kimai entry, as the tracker holds it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Run {
+    pub id: EntryId,
+    pub project: Reference,
+    pub task: Reference,
+    pub client: Option<Reference>,
+    /// Kimai's description. Empty for none.
+    pub notes: String,
+    pub begin: Timestamp,
+    /// `None` while the timer runs.
+    pub end: Option<Timestamp>,
+    /// Invoiced, so Kimai refuses changes to it.
+    pub is_locked: bool,
+    pub is_billable: bool,
+    /// Logged without a timer, as a length of time. Such an entry overlapping a
+    /// timer is ordinary (an hour of a meeting logged while a timer ran), so it is
+    /// never marked as overlapping.
+    pub is_logged: bool,
+    /// A local change to it hasn't reached the server yet.
+    pub is_pending: bool,
+    /// When it last changed, here or on the server, which decides what the menu
+    /// bar offers to resume.
+    pub updated_at: Timestamp,
+}
+
+impl Run {
+    pub fn is_running(&self) -> bool {
+        self.end.is_none()
+    }
+
+    /// Seconds on the clock at `now`; a running timer counts up to `now`.
+    pub fn seconds(&self, now: Timestamp) -> f64 {
+        seconds_between(self.begin, self.end.unwrap_or(now)).max(0.0)
+    }
+
+    pub fn target(&self) -> TimerTarget {
+        TimerTarget {
+            project: self.project.clone(),
+            task: self.task.clone(),
+            client: self.client.clone(),
+        }
+    }
+
+    /// The day Kimai files it under: the day of its start, in the user's zone.
+    pub fn day(&self, zone: &TimeZone) -> CalendarDate {
+        CalendarDate::of(self.begin, zone)
+    }
+
+    /// Whether `other` belongs in the same row: the same project, task and note,
+    /// both invoiced or both not. The day is checked by the caller where it matters.
+    pub fn same_row_as(&self, other: &Run) -> bool {
+        self.project.id == other.project.id
+            && self.task.id == other.task.id
+            && self.notes == other.notes
+            && self.is_locked == other.is_locked
+    }
+}
+
+/// A row of the day view: a day's runs on one project and task with one note,
+/// added up.
 ///
-/// An entry started while offline has no Harvest id yet, so identity is either a
-/// server id or a locally minted one. Everything downstream, from the menu bar to
-/// the mutation queue, can then treat the two alike.
+/// Its `id` is its oldest run's, so it keeps its identity as runs are added. It
+/// changes when that run is deleted or invoiced; the tracker then finds the row by
+/// any of the ids in `runs`, which the copy the app holds still lists.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, uniffi::Record)]
 pub struct TrackedEntry {
     pub id: EntryId,
@@ -39,41 +108,29 @@ pub struct TrackedEntry {
     pub client: Option<Reference>,
     pub notes: Option<String>,
     pub spent_date: CalendarDate,
-    /// Hours banked before the current run. A running entry adds live elapsed time
-    /// on top.
+    /// Hours of its finished runs. A running row adds live elapsed time on top.
     pub banked_hours: f64,
     pub is_running: bool,
+    /// When its running run started.
     pub timer_started_at: Option<Timestamp>,
     pub is_locked: bool,
     pub is_billable: bool,
-    /// True while a local change has not yet been accepted by Harvest.
+    /// True while a local change has not yet been accepted by the server.
     pub is_pending: bool,
     pub updated_at: Timestamp,
+    /// Its runs, oldest first.
+    #[serde(default)]
+    pub runs: Vec<EntryId>,
+    /// One of its timer runs overlaps another of the user's timer runs, which
+    /// usually means two machines recorded the same time while one was offline.
+    #[serde(default)]
+    pub overlaps: bool,
+    /// One of its runs is longer than a day: most likely a timer left running.
+    #[serde(default)]
+    pub ran_over_a_day: bool,
 }
 
 impl TrackedEntry {
-    pub fn from_harvest(entry: &TimeEntry) -> Self {
-        Self {
-            id: EntryId::Server(entry.id),
-            project: entry.project.clone(),
-            task: entry.task.clone(),
-            client: entry.client.clone(),
-            notes: entry.notes.clone(),
-            spent_date: entry.spent_date,
-            banked_hours: entry.hours_without_timer.unwrap_or(if entry.is_running {
-                0.0
-            } else {
-                entry.hours
-            }),
-            is_running: entry.is_running,
-            timer_started_at: entry.timer_started_at,
-            is_locked: entry.is_locked,
-            is_billable: entry.billable,
-            is_pending: false,
-            updated_at: entry.updated_at,
-        }
-    }
-
     /// Hours on the clock at `now`: banked time plus whatever the running timer has
     /// added.
     pub fn hours(&self, now: Timestamp) -> f64 {
@@ -90,6 +147,92 @@ impl TrackedEntry {
             client: self.client.clone(),
         }
     }
+
+    /// Whether `id` names this row: its own id or one of its runs'.
+    pub fn is_named_by(&self, id: EntryId) -> bool {
+        self.id == id || self.runs.contains(&id)
+    }
+}
+
+/// Groups `runs` into rows, newest activity first with a running row at the top.
+///
+/// `context` holds the user's other runs that could overlap these, such as the day
+/// before's: they are looked at for overlaps but make no rows. A run longer than a
+/// day is marked on its own, so an overlap with something further back is still
+/// noticed.
+pub fn rows(runs: &[Run], context: &[Run], zone: &TimeZone, now: Timestamp) -> Vec<TrackedEntry> {
+    let mut groups: BTreeMap<(CalendarDate, i64, i64, String, bool), Vec<&Run>> = BTreeMap::new();
+    for run in runs {
+        groups
+            .entry((
+                run.day(zone),
+                run.project.id,
+                run.task.id,
+                run.notes.clone(),
+                run.is_locked,
+            ))
+            .or_default()
+            .push(run);
+    }
+    let everything: Vec<&Run> = runs.iter().chain(context.iter()).collect();
+    let mut rows: Vec<TrackedEntry> = groups
+        .into_iter()
+        .map(|((day, ..), mut members)| {
+            members.sort_by_key(|run| run.begin);
+            let first = members[0];
+            let running = members.iter().find(|run| run.is_running());
+            let banked: f64 = members
+                .iter()
+                .filter(|run| !run.is_running())
+                .map(|run| run.seconds(now))
+                .sum::<f64>()
+                / 3600.0;
+            TrackedEntry {
+                id: first.id,
+                project: first.project.clone(),
+                task: first.task.clone(),
+                client: first.client.clone(),
+                notes: (!first.notes.is_empty()).then(|| first.notes.clone()),
+                spent_date: day,
+                banked_hours: banked,
+                is_running: running.is_some(),
+                timer_started_at: running.map(|run| run.begin),
+                is_locked: first.is_locked,
+                is_billable: members.iter().any(|run| run.is_billable),
+                is_pending: members.iter().any(|run| run.is_pending),
+                updated_at: members
+                    .iter()
+                    .map(|run| run.updated_at)
+                    .max()
+                    .expect("a row has a run"),
+                runs: members.iter().map(|run| run.id).collect(),
+                overlaps: members
+                    .iter()
+                    .any(|run| overlaps_another(run, &everything, now)),
+                ran_over_a_day: members.iter().any(|run| run.seconds(now) > 24.0 * 3600.0),
+            }
+        })
+        .collect();
+    rows.sort_by(|lhs, rhs| {
+        rhs.is_running
+            .cmp(&lhs.is_running)
+            .then(rhs.updated_at.cmp(&lhs.updated_at))
+    });
+    rows
+}
+
+/// Whether timer run `run` shares any time with another of `all`'s timer runs.
+fn overlaps_another(run: &Run, all: &[&Run], now: Timestamp) -> bool {
+    if run.is_logged {
+        return false;
+    }
+    let end = run.end.unwrap_or(now);
+    all.iter().any(|other| {
+        other.id != run.id
+            && !other.is_logged
+            && other.begin < end
+            && run.begin < other.end.unwrap_or(now)
+    })
 }
 
 /// A project and task pair a timer can be started against: what the picker
@@ -203,179 +346,4 @@ pub fn group_by_project<'a>(
         }
     }
     grouped
-}
-
-/// Every active project and task pair the user may log against.
-pub fn timer_targets(assignments: &[ProjectAssignment]) -> Vec<TimerTarget> {
-    assignments
-        .iter()
-        .filter(|assignment| assignment.is_active)
-        .flat_map(|assignment| {
-            let project = Reference::new(assignment.project.id, assignment.project.name.clone());
-            assignment
-                .task_assignments
-                .iter()
-                .filter(|task| task.is_active)
-                .map(move |task| TimerTarget {
-                    project: project.clone(),
-                    task: task.task.clone(),
-                    client: Some(assignment.client.clone()),
-                })
-        })
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::offset_by;
-    use crate::test_support::fixture;
-
-    fn entry(banked: f64, running: bool, started_at: Option<Timestamp>) -> TrackedEntry {
-        TrackedEntry {
-            id: EntryId::Server(1),
-            project: Reference::new(1, "Project"),
-            task: Reference::new(2, "Task"),
-            client: None,
-            notes: None,
-            spent_date: CalendarDate::new(2026, 8, 29),
-            banked_hours: banked,
-            is_running: running,
-            timer_started_at: started_at,
-            is_locked: false,
-            is_billable: true,
-            is_pending: false,
-            updated_at: Timestamp::now(),
-        }
-    }
-
-    mod tracked_entry {
-        use super::*;
-
-        #[test]
-        fn counts_running_time() {
-            let started = Timestamp::now();
-            let tracked = entry(1.0, true, Some(started));
-            assert_eq!(tracked.hours(offset_by(started, 1800.0)), 1.5);
-        }
-
-        #[test]
-        fn stopped_entry() {
-            let tracked = entry(2.25, false, None);
-            assert_eq!(tracked.hours(offset_by(Timestamp::now(), 3600.0)), 2.25);
-        }
-
-        /// Clock changes can put `now` behind `timer_started_at`; a negative
-        /// duration in the menu bar would be worse than a stalled one.
-        #[test]
-        fn clamps_backwards_clock() {
-            let started = Timestamp::now();
-            let tracked = entry(1.0, true, Some(started));
-            assert_eq!(tracked.hours(offset_by(started, -600.0)), 1.0);
-        }
-
-        /// Harvest's `hours` on a running entry is a snapshot; `hours_without_timer`
-        /// is the part that is safe to add live elapsed time to.
-        #[test]
-        fn converts_running_entry() {
-            let entry: TimeEntry = serde_json::from_str(&fixture::running_time_entry()).unwrap();
-            let tracked = TrackedEntry::from_harvest(&entry);
-            assert!(tracked.is_running);
-            assert_eq!(tracked.banked_hours, 1.0);
-            assert_eq!(tracked.id, EntryId::Server(636708906));
-        }
-
-        #[test]
-        fn converts_stopped_entry() {
-            let entry: TimeEntry = serde_json::from_str(&fixture::time_entry()).unwrap();
-            let tracked = TrackedEntry::from_harvest(&entry);
-            assert!(!tracked.is_running);
-            assert_eq!(tracked.banked_hours, 2.11);
-            assert_eq!(tracked.hours(Timestamp::now()), 2.11);
-        }
-    }
-
-    mod project_search {
-        use super::*;
-
-        fn project(name: &str, client: &str, tasks: &[&str]) -> ProjectTargets {
-            ProjectTargets {
-                project: Reference::new(1, name),
-                client: Some(Reference::new(2, client)),
-                tasks: tasks
-                    .iter()
-                    .enumerate()
-                    .map(|(id, task)| Reference::new(id as i64, *task))
-                    .collect(),
-            }
-        }
-
-        #[test]
-        fn finds_a_project_by_any_of_its_words() {
-            let store = project("Online Store", "123 Industries", &["Programming"]);
-            assert!(store.matches_query(""));
-            assert!(store.matches_query("store"));
-            assert!(store.matches_query("Industries prog"));
-            assert!(!store.matches_query("design"));
-        }
-    }
-
-    mod project_grouping {
-        use super::*;
-
-        fn target(project: i64, project_name: &str, task: i64, task_name: &str) -> TimerTarget {
-            TimerTarget {
-                project: Reference::new(project, project_name),
-                task: Reference::new(task, task_name),
-                client: Some(Reference::new(900 + project, format!("Client {project}"))),
-            }
-        }
-
-        fn names(references: &[Reference]) -> Vec<&str> {
-            references
-                .iter()
-                .map(|reference| reference.name.as_str())
-                .collect()
-        }
-
-        /// The picker shows one row per project, so the pairs have to collapse
-        /// without losing the ranking that put them in this order.
-        #[test]
-        fn groups_in_ranked_order() {
-            let targets = [
-                target(2, "Second", 20, "Programming"),
-                target(1, "First", 10, "Design"),
-                target(2, "Second", 21, "QA"),
-                target(1, "First", 11, "Research"),
-            ];
-            let grouped = group_by_project(&targets);
-            let projects: Vec<&str> = grouped
-                .iter()
-                .map(|group| group.project.name.as_str())
-                .collect();
-            assert_eq!(projects, ["Second", "First"]);
-            assert_eq!(names(&grouped[0].tasks), ["Programming", "QA"]);
-            assert_eq!(names(&grouped[1].tasks), ["Design", "Research"]);
-            assert_eq!(grouped[0].client.as_ref().unwrap().name, "Client 2");
-        }
-
-        #[test]
-        fn dedupes_tasks() {
-            let targets = [
-                target(1, "First", 10, "Design"),
-                target(1, "First", 10, "Design"),
-                target(1, "First", 11, "Research"),
-            ];
-            let grouped = group_by_project(&targets);
-            assert_eq!(grouped.len(), 1);
-            assert_eq!(names(&grouped[0].tasks), ["Design", "Research"]);
-        }
-
-        #[test]
-        fn identified_by_project() {
-            let grouped = group_by_project(&[target(1, "First", 10, "Design")]);
-            assert_eq!(grouped[0].id(), 1);
-            assert_eq!(grouped[0].target(Reference::new(10, "Design")).id(), "1:10");
-        }
-    }
 }

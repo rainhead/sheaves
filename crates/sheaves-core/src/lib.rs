@@ -4,10 +4,10 @@
 pub mod absence;
 pub mod budget;
 pub mod calendar_date;
-pub mod client;
 pub mod clock;
 pub mod credentials;
 pub mod demo;
+pub mod fake_kimai;
 pub mod ffi;
 pub mod hours;
 pub mod kimai;
@@ -19,6 +19,7 @@ pub mod snapshot;
 pub mod sync_status;
 pub mod tracked_entry;
 pub mod tracker;
+pub mod transport;
 
 #[cfg(test)]
 mod test_support;
