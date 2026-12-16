@@ -1,8 +1,8 @@
 //! When each machine saw the user, written as text onto the running entry.
 //!
-//! The only place on a Harvest entry that holds text of an app's own is its
-//! `external_reference`, and its `id` keeps about 250 characters. So the text is
-//! terse: a version, a base instant in whole minutes, then each machine's stretches
+//! The text goes in the entry's hidden custom field `sheaves_presence`, which the
+//! server's Sheaves plugin defines. It was written for Harvest, whose only place
+//! for an app's text kept about 250 characters, and it stays as terse: a version, a base instant in whole minutes, then each machine's stretches
 //! as minute offsets from that base, every number in base 36. Seen at one machine
 //! from nine to ten and eleven to noon, and at another from ten to eleven:
 //!
@@ -19,17 +19,7 @@ use std::collections::BTreeMap;
 use jiff::Timestamp;
 
 use super::Interval;
-use crate::models::ExternalReference;
-
-/// What marks a reference as Sheaves' to rewrite. Any other is left alone.
-pub const GROUP: &str = "sheaves-presence";
-
-/// Where the reference points. Harvest requires an http(s) URL, and shows the
-/// icon of its host on the entry.
-pub const PERMALINK: &str =
-    "https://github.com/rainhead/sheaves/blob/main/docs/presence.md#other-machines";
-
-/// The most text Harvest was seen to keep exactly; 2,000 characters failed.
+/// The most text written. A board longer than this drops its oldest stretches.
 pub const MAX_LEN: usize = 250;
 
 const VERSION: &str = "1";
@@ -50,37 +40,10 @@ pub fn is_machine_id(id: &str) -> bool {
 }
 
 impl Board {
-    /// The board a reference holds: empty for an entry with none, `None` for a
-    /// reference that is someone else's. One of Sheaves' that does not read is
-    /// treated as empty, so the next write replaces it.
-    pub fn of(reference: Option<&ExternalReference>) -> Option<Board> {
-        let Some(reference) = reference else {
-            return Some(Board::default());
-        };
-        if reference.group_id.as_deref() != Some(GROUP) {
-            // Harvest answers a reference with no id or permalink as one with
-            // nothing in it.
-            let is_empty = reference.id.is_none()
-                && reference.group_id.is_none()
-                && reference.permalink.is_none();
-            return is_empty.then(Board::default);
-        }
-        Some(
-            reference
-                .id
-                .as_deref()
-                .and_then(Board::decode)
-                .unwrap_or_default(),
-        )
-    }
-
-    /// The reference to write for this board.
-    pub fn reference(&self) -> ExternalReference {
-        ExternalReference {
-            id: Some(self.encode()),
-            group_id: Some(GROUP.to_string()),
-            permalink: Some(PERMALINK.to_string()),
-        }
+    /// The board a field's value holds: empty for an entry with none, and for
+    /// text that doesn't read, so the next write replaces it.
+    pub fn of(value: Option<&str>) -> Board {
+        value.and_then(Board::decode).unwrap_or_default()
     }
 
     /// Every stretch but those of `machine`.
@@ -345,49 +308,13 @@ mod tests {
         );
     }
 
-    mod references {
-        use super::*;
-
-        fn reference(group: Option<&str>, id: Option<&str>) -> ExternalReference {
-            ExternalReference {
-                id: id.map(str::to_string),
-                group_id: group.map(str::to_string),
-                permalink: Some(PERMALINK.to_string()),
-            }
-        }
-
-        #[test]
-        fn an_entry_with_none_is_an_empty_board() {
-            assert_eq!(Board::of(None), Some(Board::default()));
-            assert_eq!(
-                Board::of(Some(&ExternalReference::default())),
-                Some(Board::default())
-            );
-        }
-
-        #[test]
-        fn someone_elses_is_not_ours_to_rewrite() {
-            let theirs = reference(Some("PROJ"), Some("PROJ-12"));
-            assert_eq!(Board::of(Some(&theirs)), None);
-            assert_eq!(
-                Board::of(Some(&reference(None, Some("1;0;k3x9:0-1")))),
-                None
-            );
-        }
-
-        #[test]
-        fn ours_is_read() {
-            let written = board(&[("k3x9", &[(0, 5)])]);
-            assert_eq!(Board::of(Some(&written.reference())), Some(written));
-        }
-
-        #[test]
-        fn ours_garbled_is_empty_so_the_next_write_replaces_it() {
-            assert_eq!(
-                Board::of(Some(&reference(Some(GROUP), Some("nonsense")))),
-                Some(Board::default())
-            );
-        }
+    #[test]
+    fn an_entry_with_none_or_garbled_text_is_an_empty_board() {
+        assert_eq!(Board::of(None), Board::default());
+        assert_eq!(Board::of(Some("")), Board::default());
+        assert_eq!(Board::of(Some("nonsense")), Board::default());
+        let written = board(&[("k3x9", &[(0, 5)])]);
+        assert_eq!(Board::of(Some(&written.encode())), written);
     }
 
     #[test]

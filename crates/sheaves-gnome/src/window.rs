@@ -622,15 +622,9 @@ fn heading(text: &str) -> gtk::Label {
     label
 }
 
-/// The account's format for durations, or hours and minutes before it is known.
+/// The format for durations, as the core decides it for the signed-in account.
 pub fn hours_format(snapshot: &TrackerSnapshot) -> HoursFormat {
-    HoursFormat::from_time_format(
-        snapshot
-            .state
-            .company
-            .as_ref()
-            .map(|company| company.time_format.as_str()),
-    )
+    HoursFormat::for_account(snapshot.state.account.as_ref())
 }
 
 /// The project and its client on the first line, and the notes beneath:
@@ -791,6 +785,9 @@ mod tests {
             is_billable: true,
             is_pending: false,
             updated_at: Timestamp::UNIX_EPOCH,
+            runs: vec![EntryId::Server(1)],
+            overlaps: false,
+            ran_over_a_day: false,
         }
     }
 

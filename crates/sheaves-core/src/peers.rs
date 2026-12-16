@@ -1,4 +1,4 @@
-//! Sharing presence between one person's machines, through Harvest.
+//! Sharing presence between one person's machines, through the Kimai server.
 //!
 //! Start a timer on the Mac at nine, work at Hostess from ten to twelve, come back
 //! to the Mac: alone, the Mac sees two hours with nobody at it and offers to trim
@@ -21,7 +21,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::absence::{Absence, PresenceMonitor, PresenceReading};
-use crate::models::{ExternalReference, offset_by, seconds_between};
+use crate::models::{offset_by, seconds_between};
 use board::Board;
 
 /// How far back the presence log reaches. A day covers any absence worth asking
@@ -193,24 +193,25 @@ pub fn unwitnessed(absence: Absence, seen: &[Interval], threshold: f64) -> Vec<A
 
 // MARK: The running entry
 
-/// The running timer as Harvest holds it, for what is written on it.
+/// The running timer as the server holds it, for what is written on it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Posted {
     pub entry_id: i64,
     /// When the timer last started: stretches before it are about another run.
     pub timer_started_at: Timestamp,
-    pub reference: Option<ExternalReference>,
+    /// The presence field's text, if any.
+    pub presence: Option<String>,
 }
 
-/// Where the machines' stretches are kept. Harvest's running entry in the apps;
+/// Where the machines' stretches are kept. The server's running entry in the apps;
 /// tests share one in memory between two instances.
 #[async_trait]
 pub trait Noticeboard: Send + Sync {
     /// The user's running timer as it is now, or `None` when none is running.
     async fn running(&self) -> Result<Option<Posted>, String>;
 
-    /// Writes `reference` onto entry `entry_id`.
-    async fn post(&self, entry_id: i64, reference: &ExternalReference) -> Result<(), String>;
+    /// Writes `presence` into entry `entry_id`'s presence field.
+    async fn post(&self, entry_id: i64, presence: &str) -> Result<(), String>;
 
     /// Whether writing is wanted at all just now. Reading for a question is
     /// always wanted; writing once a minute is not, in Low Power Mode.
@@ -223,7 +224,7 @@ pub trait Noticeboard: Send + Sync {
 
 /// This machine's id on the board, made the first time and kept in `path`.
 ///
-/// Random rather than the host name, which would be written to Harvest, and is
+/// Random rather than the host name, which would be written to the server, and is
 /// often too long to leave room for the stretches. Four characters give over a
 /// million ids, for the few machines one person has.
 pub fn machine_id_in(path: &std::path::Path) -> String {
@@ -251,7 +252,7 @@ pub fn machine_id_in(path: &std::path::Path) -> String {
 pub const POST_EVERY: f64 = 60.0;
 
 /// How long a question waits to read the running entry before this machine
-/// decides alone. A request to Harvest may take half a minute to fail, and polls
+/// decides alone. A request to the server may take half a minute to fail, and polls
 /// wait their turn behind the one asking.
 pub const READ_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -266,7 +267,7 @@ pub struct Peers {
     /// Where the log is kept between launches, and when it was last written.
     log_file: Mutex<Option<(PathBuf, Option<Timestamp>)>>,
     /// Whose presence the log records. Evidence is of whoever is at the machine,
-    /// but the log is shared for one Harvest user, so a different user signing in
+    /// but the log is shared for one Kimai user, so a different user signing in
     /// starts it afresh.
     log_owner: Mutex<Option<i64>>,
     /// When this machine last wrote its part, or tried to.
@@ -325,7 +326,7 @@ impl Peers {
         lock(&self.board).clone()
     }
 
-    /// The Harvest user this machine works for, or `None` before one is known.
+    /// The Kimai user this machine works for, or `None` before one is known.
     pub fn set_user(&self, user_id: Option<i64>) {
         *lock(&self.user_id) = user_id;
         let Some(user_id) = user_id else {
@@ -428,28 +429,21 @@ impl Peers {
     // MARK: Reading
 
     /// When the other machines saw the user since `since`, as written on the
-    /// running entry. Empty with no board, no running timer, or a reference that
-    /// is not Sheaves'.
+    /// running entry. Empty with no board, or no running timer.
     pub async fn seen_since(&self, since: Timestamp) -> Vec<Interval> {
         let Some(board) = self.board() else {
             return Vec::new();
         };
         let Ok(read) = tokio::time::timeout(READ_WITHIN, board.running()).await else {
-            log::info!("Harvest did not answer within five seconds; deciding alone");
+            log::info!("the server did not answer within five seconds; deciding alone");
             return Vec::new();
         };
         match read {
-            Ok(Some(posted)) => match Board::of(posted.reference.as_ref()) {
-                Some(read) => read
-                    .others(&self.machine)
-                    .into_iter()
-                    .filter(|stretch| stretch.end >= since)
-                    .collect(),
-                None => {
-                    log::info!("the running entry links elsewhere, so nothing is shared on it");
-                    Vec::new()
-                }
-            },
+            Ok(Some(posted)) => Board::of(posted.presence.as_deref())
+                .others(&self.machine)
+                .into_iter()
+                .filter(|stretch| stretch.end >= since)
+                .collect(),
             Ok(None) => Vec::new(),
             Err(error) => {
                 log::info!("deciding without the other machines: {error}");
@@ -515,9 +509,7 @@ impl Peers {
                 return;
             }
         };
-        let Some(mut shared) = Board::of(posted.reference.as_ref()) else {
-            return;
-        };
+        let mut shared = Board::of(posted.presence.as_deref());
         let started = posted.timer_started_at;
         let own: Vec<Interval> = self
             .own_since(started)
@@ -531,18 +523,18 @@ impl Peers {
             return;
         }
         shared.parts.insert(self.machine.clone(), own);
-        let reference = shared.reference();
-        if posted.reference.as_ref() == Some(&reference) {
+        let text = shared.encode();
+        if posted.presence.as_deref() == Some(text.as_str()) {
             return;
         }
-        if let Err(error) = board.post(posted.entry_id, &reference).await {
+        if let Err(error) = board.post(posted.entry_id, &text).await {
             log::info!("could not share presence on the running entry: {error}");
             self.unshared.store(true, Ordering::SeqCst);
         }
     }
 
     /// [`Peers::post`], started in the background when due, and never twice at
-    /// once: a poll must not wait on Harvest.
+    /// once: a poll must not wait on the server.
     pub fn post_soon(self: &Arc<Self>, now: Timestamp) {
         if !self.post_due(now) || tokio::runtime::Handle::try_current().is_err() {
             return;
@@ -568,7 +560,7 @@ pub struct Presence {
     threshold: f64,
     peers: Arc<Peers>,
     /// Polls take turns, so the absences they report come out in order even
-    /// while one of them waits on Harvest.
+    /// while one of them waits on the server.
     turn: tokio::sync::Mutex<()>,
 }
 

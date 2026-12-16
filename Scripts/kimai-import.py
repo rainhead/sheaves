@@ -210,6 +210,17 @@ def project_budget(project):
     return {"budget": budget, "timeBudget": time_budget, "budgetType": "month" if monthly else None}
 
 
+def as_form(project_fields):
+    """A project's fields as Kimai's form takes them. It reports `timeBudget` in
+    seconds but reads a plain number sent to it as hours, so seconds go as a
+    duration in hours, minutes and seconds."""
+    fields = dict(project_fields)
+    if "timeBudget" in fields:
+        seconds = int(fields["timeBudget"])
+        fields["timeBudget"] = f"{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
+    return fields
+
+
 def sync_projects(kimai, projects, customer_ids, to_hide):
     existing = kimai.call("GET", "/projects?visible=3")
     ids = {}
@@ -223,13 +234,13 @@ def sync_projects(kimai, projects, customer_ids, to_hide):
         found = find(existing, project["id"],
                      lambda p: ident(p["customer"]) == customer and p["name"] == project["name"], claimed)
         if found is None:
-            project_id = kimai.call("POST", "/projects", {"customer": customer, **wanted})["id"]
+            project_id = kimai.call("POST", "/projects", as_form({"customer": customer, **wanted}))["id"]
         else:
             project_id = found["id"]
             current = kimai.call("GET", f"/projects/{project_id}")
             changes = patch_differences(current, wanted)
             if changes:
-                kimai.call("PATCH", f"/projects/{project_id}", changes)
+                kimai.call("PATCH", f"/projects/{project_id}", as_form(changes))
         ids[project["id"]] = project_id
         if not project["is_active"]:
             to_hide.append(f"/projects/{project_id}")

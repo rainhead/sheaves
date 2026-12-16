@@ -1,9 +1,9 @@
 import Foundation
 import Security
 
-/// Stores the Harvest personal access token in the Keychain.
+/// Stores the Kimai server's address and API token in the Keychain.
 ///
-/// The token is a bearer credential for the whole Harvest account, so it never
+/// The token is a bearer credential for the user's whole Kimai account, so it never
 /// touches UserDefaults or the app's container — only the data-protection Keychain,
 /// which keeps the macOS and iOS behaviour the same.
 ///
@@ -18,7 +18,9 @@ public final class KeychainStore: CredentialStore, Sendable {
     private let service: String
     private let account: String
 
-    public init(service: String = "com.rainhead.Sheaves", account: String = "harvest-credentials") {
+    /// The Harvest era's login is kept under the account `harvest-credentials`,
+    /// and stays there, unread, until the switch-over has drained its queue.
+    public init(service: String = "com.rainhead.Sheaves", account: String = "kimai-credentials") {
         self.service = service
         self.account = account
     }
@@ -40,12 +42,11 @@ public final class KeychainStore: CredentialStore, Sendable {
         return query
     }
 
-    /// The stored form, kept as the Swift core wrote it so a token saved before the
-    /// switch to the Rust core still reads.
+    /// The stored form.
     private struct Stored: Codable {
-        var accountID: String
+        var server: String
         var token: String
-        /// Absent from an item the Swift core saved; the core asks Harvest once.
+        /// The Kimai user the token was verified to belong to.
         var userID: Int64?
     }
 
@@ -86,7 +87,7 @@ public final class KeychainStore: CredentialStore, Sendable {
                   let stored = try? JSONDecoder().decode(Stored.self, from: data)
             else { throw Failure.malformedData }
             return Login(
-                credentials: Credentials(accountID: stored.accountID, token: stored.token),
+                credentials: Credentials(server: stored.server, token: stored.token),
                 userId: stored.userID
             )
         case errSecItemNotFound:
@@ -98,7 +99,7 @@ public final class KeychainStore: CredentialStore, Sendable {
 
     func writeStored(_ login: Login) throws {
         let data = try JSONEncoder().encode(Stored(
-            accountID: login.credentials.accountId,
+            server: login.credentials.server,
             token: login.credentials.token,
             userID: login.userId
         ))
@@ -126,7 +127,7 @@ extension KeychainStore.Failure: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .malformedData:
-            return "The saved Harvest credentials could not be read. Disconnect and paste the token again."
+            return "The saved Kimai credentials could not be read. Disconnect and paste the token again."
         case .status(let status):
             let detail = SecCopyErrorMessageString(status, nil) as String? ?? "Keychain error"
             switch status {

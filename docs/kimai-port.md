@@ -672,10 +672,374 @@ If time runs short, ship grouping for display, start, stop, resume and delete
 first, and leave absence trims for after the switch, telling Peter to trim in
 Kimai's web UI meanwhile.
 
+#### What phase 4 did, on 2026-12-15
+
+All of it shipped, absence trims included.
+
+**Tests run against a Kimai held in memory** (`crates/sheaves-core/src/fake_kimai.rs`),
+not against recorded responses. The sync is correct only if it suits how the
+server behaves, not only what it answers: Kimai ends the running entry at its
+own clock when another starts, refuses an end before its start, and refuses
+changes to an invoiced entry. A list of recorded answers can't do any of that,
+and two machines can't share one. The fake copies Kimai 2.75 where Sheaves
+depends on it, and can drop a connection, lose a reply after saving, or refuse
+a request. The client's own tests (`kimai/tests.rs`) still read responses
+recorded from the test server. The demo account is the same fake, filled with
+entries made relative to now, so in the demo starting and stopping timers works.
+
+**Server changes.** The Sheaves plugin saves the create id
+(`CreateIdSubscriber.php`); `local.yaml` gains the pinned settings and the four
+permissions. Each was checked through the API as `peter`. An empty value sent
+to `PATCH .../meta` is stored as empty text, which the client reads as no
+value, so that is how presence is cleared. Times with `Z` and with an offset
+are both read correctly across the change of clocks.
+
+**The questions phase 3 left open:**
+
+- *A row whose id changes.* The tracker finds the row an app names by its own
+  id first, then by any of the ids in the `runs` the app's copy lists, with
+  local ids mapped to the server ids they earned, among rows in the same
+  invoiced state.
+- *A create posted already ended.* Every drain is followed by a refresh, which
+  shows the entry as the server holds it, so the running timer goes from the
+  screen and presence stops writing to it. Nothing else was needed.
+- *More than one running entry.* Logged as a warning; presence uses the first.
+  Sheaves also reads `GET /api/config/timesheet` at sign-in and logs a warning
+  when the server allows more than one running entry, refuses times in the
+  future, or refuses overlapping entries. The apps don't show these yet.
+- *Typed totals.* A start moved earlier is clamped at the midnight of the
+  row's own day. A start moved later can cross into today: a timer running
+  since 22:00 yesterday, set at 09:00 to two hours, now runs from 07:00, and
+  its row moves to today, because that is when the time it holds fell. The
+  latest run is the one that began last; of two that began together, the one
+  still running.
+- *Budgets.* A time budget counts every entry, a running one up to now. A money
+  budget counts what the billable entries earn (`rate`). A project with both
+  shows its time budget. A page holds 500 entries and the client follows the
+  pages.
+- *A row whose runs differ.* It is billable if any run is, pending if any run
+  is, and its time of last change is its latest run's.
+- *Logging time on a day that isn't loaded.* The day is read first. Offline,
+  the entry starts at nine; it carries the `logged` tag, so an overlap isn't
+  marked.
+- *Starting on a target.* Without a note, start carries on the latest row today
+  on that target whatever its note, as in the Harvest code; with a note, only a
+  row with the same note.
+
+**What the first reviews changed.** CodeRabbit and a Fable review of the code
+found no way for a create to land twice or for a change to reach the wrong
+account, and a set of narrower faults, all fixed:
+
+- The queue records what each attempt sent before sending it: the end a create
+  was posted with, and the run a stop ended, which can be another run of the
+  row than the one the stop names. A retry after a lost reply recognises both.
+- A running create that the user deleted before it was sent is never posted;
+  one they stopped is posted already ended. Neither ends another machine's
+  timer for time the user took back, as a stop folded into the create already
+  didn't.
+- A stop whose read-back fails waits for the next drain, rather than being
+  thrown away. Logged time is posted without its tag if the tag can't be made.
+- An app's copy of a row is matched by its day, target and note as well as its
+  ids, so a delete can't reach runs that moved to another row since.
+- A sync keeps the local copy of runs with changes still queued, so a timer
+  started while the list was being fetched doesn't vanish until the next sync.
+- An absence trimmed and logged is queued in one step.
+- The account (time zone, first weekday, weekly hours) is read again every ten
+  minutes with the projects, not only at sign-in.
+- The server's address is spelled one way (`kimai::server_key`), so the same
+  server typed with a trailing slash still owns its queue and cache.
+- The plugin clears a create id and presence that Kimai's restart copied onto a
+  new entry; this was checked on the test server.
+
+Declined: a lost create that another machine moves more than a day before the
+retry is posted twice (the lookup searches the day before to the day after, and
+issue #69 removes the guess); and presence kept per user id rather than per
+server and user id, since one person uses one server.
+
+**A cost of the two-minute rule, accepted.** A stop that finds its entry ended
+by another machine ends a run in the same row begun up to two minutes after the
+stop, at its start, because the clocks may disagree. It can't tell that from a
+quick real restart: the Mac stops offline at 10:00, Peter carries on the same
+row on Hostess at 10:01, and when the Mac syncs, the new run ends where it
+began. Issue #69 removes the guess.
+
+**What else changed.** `Account` replaces Harvest's user and company in the
+state the apps draw: the user's name and id, the server, the time zone, the
+first weekday and the weekly hours. Kimai has no account-wide format for
+durations, so both apps show hours and minutes. The saved snapshot and queue
+are `kimai-cache.json` and `kimai-queue.json`; the Keychain item is
+`kimai-credentials`; the GNOME keyring item carries the attribute
+`service=kimai`. The Harvest era's files and logins are left where they are,
+unread, for phase 6 to drain and delete. The apps' sign-in asks for a server
+and a token; the rest of their wording still says Harvest, for phase 5.
+
+#### Phase 4b: one endpoint that applies each change once (proposed 2026-12-16, revised after review)
+
+**Why.** Two review rounds of phase 4 kept finding bugs in one place: how the
+queue tells, after a lost reply, whether its own earlier attempt landed. It
+infers that from the ends it remembers writing, what each attempt sent, and a
+search for its create id within a day of the create's date. Each fix added
+another remembered fact with gaps of its own. A Fable review of the design
+(2026-12-16) found that every one of those bugs answers a question the server
+could answer exactly, and recommended making the server answer it. Peter agreed
+the same day. A Fable review of this plan, checked against Kimai 2.75's source,
+said to build it with the changes now written in below.
+
+The queue answers two questions when it sends a change, and only the first
+changes here:
+
+1. *Did my earlier attempt land?* This happens after every lost reply, so
+   often. After this phase the server answers it, exactly.
+2. *What did the other machine do meanwhile?* This is rare, and no protocol
+   answers it exactly. The rules phase 3 chose for it (the two-minute
+   allowance, a stop that looks for a running run of the same row) stay in the
+   client as they are.
+
+**The endpoint.** The Sheaves plugin adds `POST /api/sheaves/changes`. Its body
+names one change and its id. Keys have no underscores, because Kimai's API
+rewrites underscored keys in a request body to camel case.
+
+```json
+{"id": "<uuid>", "create": {"project": 1, "activity": 2, "begin": "...", "end": null,
+                            "description": "...", "tags": "logged"}}
+{"id": "<uuid>", "update": {"timesheet": 41, "begin": "...", "end": "...", "project": 1,
+                            "activity": 2, "description": "..."}}
+{"id": "<uuid>", "stop":   {"timesheet": 41, "end": "...", "endWas": null}}
+{"id": "<uuid>", "delete": {"timesheet": 41}}
+```
+
+- **Ids.** A create's id is its local entry id (`Create.local`), which the
+  plugin already stores in `sheaves_create_id`, so creates attempted with the
+  old `POST /api/timesheets` are found too. Every other change uses the id the
+  queue minted for it (`Queued.id`).
+- **A stop is conditional.** A stop is the one change the queue decides from
+  what it reads (which run to end, and when), so a decision replayed hours later
+  could be stale: the Mac decides to end run 57 at 10:00 and loses the
+  connection, Peter stops 57 on Hostess at 11:00, and the replay would set the
+  end back to 10:00. So a stop carries the end it read (`endWas`, `null` for a
+  running entry). The server applies it only if the entry's end still equals
+  that. Otherwise it answers that the stop wasn't applied, with the entry as it
+  is, and the queue decides again, under a new id, by the phase 3 rules.
+  Creates, updates and deletes carry what the user asked for, not a decision,
+  so they need no condition.
+- **The reply** is the entry exactly as `GET /api/timesheets/{id}` gives it,
+  or `204` for a delete, with a header `X-Sheaves-Applied: yes|no|conflict`.
+  `no` means it had been applied before; the entry is as it is now. A change
+  the server refuses gets the same `400` or `403` as Kimai's own API, and
+  nothing is recorded, so sending it again is refused again.
+
+**How the controller works.** In one database transaction (Kimai turns on
+Doctrine's savepoints, so `TimesheetService`'s own transactions nest inside it):
+
+1. **Lock first.** The first statement locks the user's row
+   (`SELECT … FOR UPDATE` on `kimai2_users`). Only then is anything loaded:
+   the entry by the id in the body, not from the route, since Doctrine and
+   MySQL's snapshot would otherwise hand back what was read before the lock.
+   The change ids sit in custom fields, whose values have no unique index, so
+   the lock is the only thing that makes a change apply once. Two requests for
+   one user, from two machines or a retry that overtakes its first attempt,
+   run one after the other.
+2. **Was it applied?** A create is found by `sheaves_create_id` among all the
+   user's entries, with no date window. Any other change is found by its id in
+   a new hidden field on the entry, `sheaves_changes`, which keeps the ids of
+   the last 100 changes applied to it. A delete whose entry is gone counts as
+   applied.
+3. **Apply it as Kimai's API would.** The controller hands each change on to
+   Kimai's own API controller as an internal request (Symfony's sub-request),
+   inside its transaction: `POST`, `PATCH` or `DELETE` on
+   `/api/timesheets`. Kimai's form then parses times, project, activity and
+   tags, and its access checks give the `403` for an invoiced entry, exactly as
+   for a request from outside. Before handing a change on, the controller sets
+   its own custom fields on the entry; a refusal rolls the transaction back,
+   so a refused change leaves no id behind (a contract test proves it against
+   the real server).
+4. **A running create switches the timer.** Before saving it, the controller
+   ends each of the user's running entries that began at or before the
+   create's begin, at that begin, by setting the end and calling
+   `TimesheetService::saveTimesheet`, which doesn't validate,, so a hidden project or a budget can't
+   refuse the switch. (`stopTimesheet` can't be used: it always ends at the
+   server's now.) If one began later, the create is saved ended at that
+   entry's begin instead, and nothing else changes. Kimai's own stop of
+   running entries then finds none.
+5. **Housekeeping in the same transaction.** Whenever it writes an end, the
+   controller clears `sheaves_presence` on that entry, which today takes a
+   second request after a stop and never happens for a timer that a switch
+   ends. It creates the `logged` tag if a create asks for it and it doesn't
+   exist, which today is a separate request.
+6. **Who set the end.** Every end the endpoint writes is recorded in a hidden
+   field, `sheaves_end`, as the sending machine's id (the one presence already
+   uses, `peers/board.rs`) and the end as an instant in UTC. A stop that reads
+   its entry later can tell an end its own machine wrote, which it may move
+   earlier, from anyone else's: only while the entry's end still equals the
+   one recorded. An edit in Kimai's web UI changes the end and not the field,
+   so it reads as someone else's. This replaces the queue's list of written
+   ends, and it survives a lost queue file.
+
+**The plugin.**
+- `SheavesBundle` overrides `getPath()` to return its own folder.
+  `AbstractBundle`'s default points two folders up, where Kimai's route loader
+  finds nothing and the endpoint answers `404` without an error.
+- `Resources/config/routes.yaml` loads the controller's attributes under
+  `/api`. The controller carries `#[IsGranted('API')]`, like Kimai's own API
+  controllers.
+- `CreateIdSubscriber` gets the create id from a small shared service that the
+  controller fills from the body (the header stays for the old `POST`). It
+  clears all four Sheaves fields (`sheaves_create_id`, `sheaves_changes`,
+  `sheaves_end`, `sheaves_presence`) on any other new entry, since Kimai's
+  restart and duplicate copy every custom field.
+
+**What changes in the client.**
+- `KimaiClient::apply_change`, and the same endpoint in `fake_kimai.rs`.
+- Each queued change keeps the id it is sent under. A retry sends the same id
+  and may send a fresh body: the server ignores the body if the first attempt
+  landed. A create that the user deleted since is sent already ended at its
+  begin, so it ends no other timer, and the queued delete removes it. One the
+  user stopped since is sent ended at the stop.
+- `deliver_create` becomes one request. `find_created`, `written_ends`,
+  `sent_to`, `sent_end`, `remember_end`, `ensure_tag` and the presence clearing
+  after a stop go.
+- `deliver_stop` reads the entry, decides by the phase 3 rules (reading
+  `sheaves_end` for "an end this machine wrote"), and sends a conditional
+  stop. On a conflict it reads and decides again, under a new id.
+- The tracker, runs and rows, the mutations the apps queue, presence, and the
+  tracker's tests don't change.
+
+**The wire, as built.** Every body has `id` (a UUID) and `machine` (the
+four-character id presence already uses, from `machine.json`), and exactly one
+of these:
+
+| change   | fields                                                                  |
+|----------|-------------------------------------------------------------------------|
+| `create` | `project`, `activity`, `begin`, `end` (absent or null: running), `description`, `tags` (comma-separated) |
+| `update` | `timesheet`, and any of `begin`, `end`, `project`, `activity`, `description`, applied as `PATCH` applies them |
+| `stop`   | `timesheet`, `end`, `endWas` (the end the queue read: a time, or null for a running entry) |
+| `delete` | `timesheet` |
+
+Times go out as instants with `Z`, as everywhere else. The reply to a create,
+an update or a stop is the entry as `GET /api/timesheets/{id}` gives it; to a
+delete, `204`. The header `X-Sheaves-Applied` says `yes` (applied now), `no`
+(applied before; nothing changed now) or, for a stop only, `conflict` (the
+entry's end no longer equals `endWas`; nothing changed, and the reply carries
+the entry as it is). A delete of an entry that is gone answers `204` with `no`.
+Refusals are Kimai's own `400`, `403` and `404`.
+
+Two hidden custom fields on each entry:
+- `sheaves_changes`: a JSON array of the ids of the last 100 updates and stops
+  applied to the entry, oldest first. (A create's id is in `sheaves_create_id`.)
+- `sheaves_end`: `{"machine": "ab12", "end": "2026-12-16T18:00:00Z"}`, written
+  whenever the endpoint sets an entry's end: a stop, an update that sets `end`,
+  a create saved with an end (sent or because a later timer won), and an entry a
+  switch ended, each with the sending machine. Writing an end also clears
+  `sheaves_presence`. A stop reads the field to tell an end its own machine
+  wrote, which it may move earlier, from anyone else's: only while the entry's
+  end still equals the one recorded.
+
+The queue records the stop it decided before sending it (its change id, the
+entry, the end and `endWas`), and a retry sends that same stop. On `conflict`
+it forgets that stop, reads the entry and decides again under a new change id,
+at most three times in one drain. Updates and deletes are sent under the
+queued change's own id.
+
+**Order of work, and a checkpoint.** The create comes first: exactly once,
+with the timer switch in one transaction. It reuses `sheaves_create_id`, needs
+no new field, and removes most of what the reviews kept finding. It can ship
+alone if stops, updates and deletes slip. **Checkpoint 2026-12-19:** a create
+and a retried create pass against the test server. Meanwhile the fallback's
+own queue fix (keep every end written to an entry, not only the latest) is
+finished first, so that shipping phase 4 as it is remains possible.
+
+**Tests.** The queue's tests run against the fake as now. Contract tests run
+against the fake and, when `SHEAVES_CONTRACT_SERVER` names one, against a
+scratch Kimai, so the fake and the PHP can't drift apart unseen:
+- a create, a retried create, and a running create with an earlier and with a
+  later running entry, and one begun at the same second;
+- a stop, a retried stop, and a stop whose entry's end changed since (conflict);
+- an update retried after another client changed the entry, which is not
+  applied again;
+- a delete sent twice; a refusal, which leaves no change id behind;
+- a create retried after its entry was deleted, which pins the accepted gap
+  below;
+- an entry made by Kimai's restart or duplicate, which carries none of the four
+  fields;
+- against the scratch Kimai only: the same create sent several times at once
+  yields one entry, which tests the lock.
+
+Run them against the test server before every Kimai upgrade, since the plugin
+calls Kimai's own classes.
+
+**Accepted gaps.**
+- A create whose reply was lost, and whose entry the other machine deleted
+  before the retry, is created again: its id went with the entry. A table of
+  applied change ids would remember it, and would back up the lock with a
+  unique key; that is for issue #69.
+- Kimai's web edit form posts custom fields back with the values they had when
+  the page loaded. A form left open while Sheaves writes to the entry, then
+  saved, puts back the old end (as Kimai does anyway), the old change ids, the
+  old `sheaves_end` and the old presence.
+- The guesses about the other machine: the stop offline at 10:00 that ends a
+  real restart made at 10:01 on the other machine stays an accepted cost.
+
+**Deadline.** If the create isn't passing its contract tests against the test
+server by 2026-12-23, phase 4 ships as it is, with round 2's fixes to the
+queue, and this phase moves to after the switch-over. The tracker's side is the
+same either way.
+
+**Built on 2026-12-16, ahead of the checkpoint.** Creates, updates, stops and
+deletes all go through the endpoint. The queue no longer keeps a list of the
+ends it wrote, a record of what each attempt sent, or a date window to search
+for a lost create. The contract tests (`crates/sheaves-core/tests/contract.rs`)
+pass against the fake and against the test Kimai:
+
+```sh
+SHEAVES_CONTRACT_SERVER=http://127.0.0.1:8020 \
+SHEAVES_CONTRACT_TOKEN_FILE=<a file holding a test user's API token> \
+  run-tests cargo test -p sheaves-core --test contract
+```
+
+They make their entries on a random day in 2001, delete them afterwards, and
+refuse to run while the account has a running timer. Two things learned on the
+way:
+- Kimai's request decoder hands numbers and nulls in a JSON body on as text,
+  for its forms, so the endpoint reads an entry id from text and empty text as
+  no end.
+- A plugin's routes load only if the bundle's `getPath()` returns its own
+  folder, as the review predicted.
+
+A stop that keeps meeting a changed end gives up after three decisions in one
+drain and waits for the next. Until a machine has joined presence it sends an
+empty machine id; the apps join before the first sync, so only the demo and
+tests do this.
+
+**After the review of 2026-12-16.** Every answer the endpoint gives carries
+`X-Sheaves-Endpoint: 1`, refusals included. An answer without it came from
+something else, most likely Kimai's router answering 404 because the plugin
+isn't loaded; the queue keeps the change and the apps say the plugin is
+missing, where before a missing plugin would have emptied the queue. A stop
+the queue sends again and Kimai refuses (its entry's begin moved meanwhile) is
+decided again rather than dropped. A stop's search for the running entry of
+the same row now stays within the stopped entry's day. An update or stop can't
+clear an end. The fake now refuses everything the PHP refuses, and the
+contract tests cover a refusal followed by a retry, Kimai's restart and
+duplicate, and a create sent again after its entry was deleted.
+
+**After the fifth review, the same day.** The endpoint reads an entry, and the
+running entries a switch ends, with a lock on their rows: Kimai's own writes,
+such as a stop pressed in its web pages, don't take the user's lock but do
+wait for a row's. An entry keeps its last 100 change ids. A create stopped
+offline after its start was edited is sent finished, as the user left it, so
+its arrival switches no other machine's timer. The tracker changes its runs and
+queues the matching changes under one lock, so a refresh can't drop a run in
+between. Narrower problems the reviews found outside the endpoint are in
+[#71](https://github.com/rainhead/sheaves/issues/71).
+
 ### Phase 5: the apps, docs and a release (Mac, then Hostess)
 
-Change sign-in on the Mac and in the GNOME app to ask for the server address
-and token. Remove "Harvest" from what the apps say. Rewrite the README's
+Sign-in already asks for the server address and token (phase 4). Remove
+"Harvest" from what the apps say. Show a row whose runs overlap
+(`TrackedEntry.overlaps`) and one whose run went past midnight
+(`ran_over_a_day`), and let the user fix it, by shortening or deleting a run,
+from the day view: every hazard this plan accepts until issue #69 rests on Peter
+seeing the overlap. The core computes both flags now; neither app shows them yet. Rewrite the README's
 "Connecting to Harvest" section and the parts of "How it works" that explain
 Harvest's behaviour. Update `CLAUDE.md`. Release 0.3.0 with the Mac zip and the
 `.deb`.

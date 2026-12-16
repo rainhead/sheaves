@@ -135,7 +135,7 @@ mod kept_on_disk {
         );
     }
 
-    /// Presence is answered for one Harvest user, so a log kept for someone else
+    /// Presence is answered for one Kimai user, so a log kept for someone else
     /// is neither restored nor served.
     #[test]
     fn another_users_log_is_not_restored() {
@@ -337,17 +337,17 @@ mod sharing {
 
     /// A running entry in memory, counting the writes it is sent.
     struct Entry {
-        reference: Mutex<Option<ExternalReference>>,
+        presence: Mutex<Option<String>>,
         posts: AtomicUsize,
         low_power: AtomicBool,
-        /// Harvest unreachable: every write fails.
+        /// The server unreachable: every write fails.
         failing: AtomicBool,
     }
 
     impl Entry {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                reference: Mutex::new(None),
+                presence: Mutex::new(None),
                 posts: AtomicUsize::new(0),
                 low_power: AtomicBool::new(false),
                 failing: AtomicBool::new(false),
@@ -361,16 +361,16 @@ mod sharing {
             Ok(Some(Posted {
                 entry_id: 1,
                 timer_started_at: at(0.0),
-                reference: self.reference.lock().unwrap().clone(),
+                presence: self.presence.lock().unwrap().clone(),
             }))
         }
 
-        async fn post(&self, _: i64, reference: &ExternalReference) -> Result<(), String> {
+        async fn post(&self, _: i64, presence: &str) -> Result<(), String> {
             if self.failing.load(Ordering::SeqCst) {
-                return Err("Harvest is unreachable".to_string());
+                return Err("the server is unreachable".to_string());
             }
             self.posts.fetch_add(1, Ordering::SeqCst);
-            *self.reference.lock().unwrap() = Some(reference.clone());
+            *self.presence.lock().unwrap() = Some(presence.to_string());
             Ok(())
         }
 
@@ -432,7 +432,7 @@ mod sharing {
         let earlier = Board {
             parts: [("mac".to_string(), vec![span(1.0, 5.0)])].into(),
         };
-        *entry.reference.lock().unwrap() = Some(earlier.reference());
+        *entry.presence.lock().unwrap() = Some(earlier.encode());
         let mac = Arc::new(Peers::new(THRESHOLD, "mac"));
         mac.share_on(entry.clone());
         mac.note_presence(at(10.0));

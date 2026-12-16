@@ -1,6 +1,7 @@
 //! Two machines sharing presence through the running entry, against one simulated
-//! Harvest: the scenarios `docs/gnome-port.md` gives for phase 5, which phase 9
-//! moved off the tailnet.
+//! Kimai: the scenarios `docs/gnome-port.md` gives for phase 5, which phase 9
+//! moved off the tailnet. The board is the running entry's custom field
+//! `sheaves_presence`.
 
 mod support;
 
@@ -8,19 +9,19 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use serde_json::json;
 
 use sheaves_core::absence::{Absence, AbsenceResolution, PresenceReading};
-use sheaves_core::client::{Credentials, HarvestClient};
 use sheaves_core::clock::{Clock, ManualClock};
 use sheaves_core::credentials::{CredentialStore, Login, MemoryCredentialStore};
-use sheaves_core::peers::board::{Board, GROUP};
+use sheaves_core::fake_kimai::FakeKimai;
+use sheaves_core::kimai::{KimaiClient, fields};
+use sheaves_core::peers::board::Board;
 use sheaves_core::peers::{Peers, Presence};
 use sheaves_core::queue::MutationQueue;
 use sheaves_core::snapshot::SnapshotStore;
 use sheaves_core::tracker::TimeTracker;
 
-use support::{FakeHarvest, USER_ID, target};
+use support::{Held, USER_ID, credentials, hours_between, server, target};
 
 const THRESHOLD: f64 = 15.0 * 60.0;
 const POLL: f64 = 30.0;
@@ -38,7 +39,7 @@ struct Machine {
 
 struct Desk {
     clock: Arc<ManualClock>,
-    harvest: Arc<FakeHarvest>,
+    server: Arc<FakeKimai>,
     mac: Machine,
     hostess: Machine,
     /// The Mac's presence as it was before sharing: given the Mac's readings,
@@ -55,17 +56,19 @@ enum At {
     Away,
 }
 
+/// `text`, such as "09:30", on the day of the scenarios, in the user's zone.
 fn clock_at(text: &str) -> Timestamp {
-    format!("2026-08-29T{text}:00Z").parse().unwrap()
+    format!("2026-12-15T{text}:00-08:00").parse().unwrap()
 }
 
 impl Desk {
     /// Both machines launched at eight, on the same account.
     async fn new() -> Self {
-        let clock = Arc::new(ManualClock::new(clock_at("08:00"), TimeZone::UTC));
-        let harvest = FakeHarvest::new(clock.clone());
-        let mac = Self::launch("mac", &clock, &harvest).await;
-        let hostess = Self::launch("host", &clock, &harvest).await;
+        let zone = TimeZone::get("America/Los_Angeles").unwrap();
+        let clock = Arc::new(ManualClock::new(clock_at("08:00"), zone));
+        let server = server(clock.clone());
+        let mac = Self::launch("mac", &clock, &server).await;
+        let hostess = Self::launch("host", &clock, &server).await;
         let mac_alone = Presence::new(
             THRESHOLD,
             clock.now(),
@@ -73,7 +76,7 @@ impl Desk {
         );
         Self {
             clock,
-            harvest,
+            server,
             mac,
             hostess,
             mac_alone,
@@ -81,18 +84,14 @@ impl Desk {
         }
     }
 
-    async fn launch(
-        machine: &str,
-        clock: &Arc<ManualClock>,
-        harvest: &Arc<FakeHarvest>,
-    ) -> Machine {
+    async fn launch(machine: &str, clock: &Arc<ManualClock>, server: &Arc<FakeKimai>) -> Machine {
         let directory = tempfile::tempdir().unwrap();
         let credentials = Arc::new(MemoryCredentialStore::new(Some(Login {
-            credentials: Credentials::new("12345", "token"),
+            credentials: credentials(),
             user_id: Some(USER_ID),
         })));
         let tracker = TimeTracker::new(
-            HarvestClient::new(None, harvest.clone(), 0.0),
+            KimaiClient::new(None, server.clone(), 0.0),
             credentials as Arc<dyn CredentialStore>,
             SnapshotStore::new(directory.path().join("cache.json")),
             MutationQueue::open(directory.path().join("queue.json"), clock.clone()),
@@ -144,7 +143,7 @@ impl Desk {
 /// What `machine`'s sensors read at `now`.
 fn reading(machine: &Machine, now: Timestamp) -> PresenceReading {
     PresenceReading {
-        seconds_since_input: support::hours_between(machine.last_input, now) * 3600.0,
+        seconds_since_input: hours_between(machine.last_input, now) * 3600.0,
         ..PresenceReading::default()
     }
 }
@@ -170,9 +169,16 @@ async fn settle() {
 
 /// The stretches written on the running entry, by machine.
 fn shared(desk: &Desk) -> Option<Board> {
-    let reference = desk.harvest.only_entry().external_reference?;
-    assert_eq!(reference["group_id"], GROUP);
-    Board::decode(reference["id"].as_str()?)
+    Board::decode(&desk.server.presence()?)
+}
+
+/// Hours the server's entries add up to at `now`, a running one counted up to it.
+fn billed(desk: &Desk, now: Timestamp) -> f64 {
+    desk.server
+        .timesheets()
+        .iter()
+        .map(|entry| hours_between(entry.begin, entry.end.unwrap_or(now)))
+        .sum()
 }
 
 /// Start a timer on the Mac at nine, work at Hostess from ten to twelve, come back
@@ -248,23 +254,25 @@ async fn a_shared_lunch_prompts_on_both_and_one_answer_clears_the_other() {
         .await;
 
     // No word passes between the machines: the Mac learns of the trim at its
-    // next look at Harvest, which is within a minute while a timer runs.
+    // next look at the server, which is within a minute while a timer runs.
     assert_eq!(prompts(&desk.mac).len(), 1);
     desk.mac.tracker.sync().await;
     assert_eq!(prompts(&desk.mac), []);
-    // Three hours from nine to twelve, and running again from when the user came
-    // back, a minute and a half before the restart reached Harvest.
-    let entry = desk.harvest.only_entry();
-    assert!((entry.banked - 3.025).abs() < 0.01, "{entry:?}");
-    assert!(entry.running_since.is_some());
+    // Nine until the user left, and a new run from when they came back.
+    let entries = desk.server.timesheets();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[0].begin, clock_at("09:00"));
+    assert_eq!(entries[0].end, Some(on_hostess[0].began));
+    assert_eq!(entries[1].begin, on_hostess[0].ended);
+    assert!(entries[1].is_running(), "{entries:?}");
 }
 
 /// The timer started at nine on the Mac. At two, Hostess trims the absence from ten
 /// to twelve and carries on; at half past two the user stops the timer on the Mac,
-/// which has been asleep and has not heard. Today the Mac would send five and a
-/// half hours; it sends one hour, plus two and a half since twelve.
+/// which has been asleep and has not heard. The stop must end the run that
+/// began at twelve, not leave it running, and must not touch the first run.
 #[tokio::test]
-async fn a_stop_after_a_trim_elsewhere_sends_what_harvest_implies() {
+async fn a_stop_after_a_trim_elsewhere_ends_the_run_that_replaced_it() {
     let mut desk = Desk::new().await;
     desk.spend(At::Mac, "09:00").await;
     desk.mac.tracker.start(&target(), None).await;
@@ -293,9 +301,12 @@ async fn a_stop_after_a_trim_elsewhere_sends_what_harvest_implies() {
     assert_eq!(believed.timer_started_at, Some(clock_at("09:00")));
     desk.mac.tracker.stop_running().await;
 
-    let entry = desk.harvest.only_entry();
-    assert!(entry.running_since.is_none());
-    assert!((entry.banked - 3.5).abs() < 0.02, "{entry:?}");
+    let entries = desk.server.timesheets();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[0].end, Some(clock_at("10:00")));
+    assert_eq!(entries[1].begin, clock_at("12:00"));
+    assert_eq!(entries[1].end, Some(clock_at("14:30")));
+    assert!(desk.server.running().is_empty());
 }
 
 /// A stop removes what was shared: the stretches were about the timer while it
@@ -314,33 +325,34 @@ async fn a_stop_removes_what_was_shared() {
     assert!(hostess[0].start >= clock_at("09:00"), "{hostess:?}");
 
     desk.mac.tracker.stop_running().await;
-    assert_eq!(desk.harvest.only_entry().external_reference, None);
+    assert_eq!(desk.server.presence(), None);
 }
 
-/// An entry linked elsewhere, to an issue tracker say, is left as it is, and the
-/// machines decide alone, as they did before sharing.
+/// Text in the field that is not a board, left by an older version or typed in
+/// the web interface, reads as an empty board and is replaced at the next write.
 #[tokio::test]
-async fn someone_elses_reference_is_left_alone() {
+async fn text_that_is_not_a_board_is_replaced() {
     let mut desk = Desk::new().await;
     desk.spend(At::Mac, "09:00").await;
     desk.mac.tracker.start(&target(), None).await;
     desk.hostess.tracker.sync().await;
-    let theirs = json!({
-        "id": "PROJ-12", "group_id": "PROJ",
-        "permalink": "https://tracker.example/PROJ-12",
+    let id = desk.server.only_entry().id;
+    desk.server.edit(id, |entry| {
+        entry
+            .meta
+            .insert(fields::PRESENCE.to_string(), "PROJ-12".to_string());
     });
-    desk.harvest.set_reference(theirs.clone());
 
     desk.spend(At::Mac, "10:00").await;
     desk.spend(At::Hostess, "12:00").await;
     desk.spend(At::Mac, "12:10").await;
 
-    assert_eq!(desk.harvest.only_entry().external_reference, Some(theirs));
-    assert_eq!(prompts(&desk.mac).len(), 1, "{:?}", desk.mac.absences);
+    let board = shared(&desk).expect("a machine wrote a board over it");
+    assert!(board.parts.contains_key("host"), "{board:?}");
 
-    // And the stop leaves it too.
+    // And the stop clears it.
     desk.mac.tracker.stop_running().await;
-    assert!(desk.harvest.only_entry().external_reference.is_some());
+    assert_eq!(desk.server.presence(), None);
 }
 
 /// A minute between writes, and none while nobody is at the machine.
@@ -350,29 +362,29 @@ async fn writes_about_once_a_minute_while_it_sees_the_user() {
     desk.spend(At::Mac, "09:00").await;
     desk.mac.tracker.start(&target(), None).await;
     desk.hostess.tracker.sync().await;
-    let before = desk.harvest.reference_writes();
+    let before = desk.server.presence_writes();
     desk.spend(At::Mac, "09:10").await;
-    let busy = desk.harvest.reference_writes() - before;
+    let busy = desk.server.presence_writes() - before;
     assert!((9..=11).contains(&busy), "{busy} writes in ten minutes");
 
-    let before = desk.harvest.reference_writes();
+    let before = desk.server.presence_writes();
     desk.spend(At::Away, "09:20").await;
-    let idle = desk.harvest.reference_writes() - before;
+    let idle = desk.server.presence_writes() - before;
     assert!(idle <= 1, "{idle} writes with nobody there");
 }
 
 /// With no timer running, there is nothing to share, and no reason to ask
-/// Harvest once a minute whether there is.
+/// the server once a minute whether there is.
 #[tokio::test]
 async fn asks_nothing_while_no_timer_runs() {
     let mut desk = Desk::new().await;
-    let before = desk.harvest.running_reads();
+    let before = desk.server.running_reads();
     desk.spend(At::Mac, "08:30").await;
-    assert_eq!(desk.harvest.running_reads(), before);
+    assert_eq!(desk.server.running_reads(), before);
 }
 
 /// Both machines ask about the same lunch. Keep on one says the user was working
-/// through it, and the other stops asking once it next looks at Harvest.
+/// through it, and the other stops asking once it next looks at the server.
 #[tokio::test]
 async fn keep_on_one_machine_withdraws_the_other_question() {
     let mut desk = Desk::new().await;
@@ -400,10 +412,11 @@ async fn keep_on_one_machine_withdraws_the_other_question() {
         .resolve(&on_hostess[0], &running, &AbsenceResolution::Keep)
         .await;
 
-    // Nothing in Harvest's hours changed: three hours from nine, still running.
-    let entry = desk.harvest.only_entry();
-    assert!(entry.running_since.is_some());
-    // The Mac still asks until it looks at Harvest, and then does not.
+    // Nothing changed in the entries: one run from nine, still running.
+    let entry = desk.server.only_entry();
+    assert_eq!(entry.begin, clock_at("09:00"));
+    assert!(entry.is_running());
+    // The Mac still asks until it looks at the server, and then does not.
     assert_eq!(prompts(&desk.mac).len(), 1);
     desk.mac.tracker.sync().await;
     assert_eq!(prompts(&desk.mac), []);
@@ -436,9 +449,8 @@ async fn presence_elsewhere_that_stops_short_leaves_the_question() {
 
 /// Both machines ask about the same lunch, and both are answered Trim and keep
 /// timing before either has seen the other's answer. The second trim's stop is
-/// dropped as stale, and its restart patches the total to its own arithmetic,
-/// which is the first's on a record of the same lunch: the hours come out the
-/// same within the minute the two absences differ by.
+/// dropped as stale, and its new run lands ended where the first one began, so
+/// the hours come out the same within the minute the two absences differ by.
 #[tokio::test]
 async fn trimming_the_same_lunch_on_both_machines_bills_it_once() {
     let mut desk = Desk::new().await;
@@ -469,9 +481,10 @@ async fn trimming_the_same_lunch_on_both_machines_bills_it_once() {
             &AbsenceResolution::TrimAndContinue,
         )
         .await;
-    let after_one = desk.harvest.only_entry();
+    let one_trim_at = desk.clock.now();
+    let after_one = billed(&desk, one_trim_at);
 
-    // The Mac has not looked at Harvest since, so it still asks, and is answered.
+    // The Mac has not looked at the server since, so it still asks, and is answered.
     desk.clock.advance(20.0);
     let running = desk.mac.tracker.state().running_entry().cloned().unwrap();
     desk.mac
@@ -480,14 +493,19 @@ async fn trimming_the_same_lunch_on_both_machines_bills_it_once() {
         .await;
     desk.mac.tracker.sync().await;
 
-    let after_both = desk.harvest.only_entry();
     let now = desk.clock.now();
-    assert!(after_both.running_since.is_some(), "{after_both:?}");
-    // Three hours from nine to noon, and running since the user came back.
-    let expected = after_one.hours(now);
-    let billed = after_both.hours(now);
+    assert_eq!(
+        desk.server.running().len(),
+        1,
+        "{:?}",
+        desk.server.timesheets()
+    );
+    let after_both = billed(&desk, now);
+    // The one trim's total, a moment later: three hours to noon, and the run
+    // since the user came back.
+    let expected = after_one + hours_between(one_trim_at, now);
     assert!(
-        (billed - expected).abs() < 2.0 / 60.0,
-        "billed {billed:.3} h, one trim alone {expected:.3} h"
+        (after_both - expected).abs() < 2.0 / 60.0,
+        "billed {after_both:.3} h, one trim alone {expected:.3} h"
     );
 }

@@ -4,16 +4,8 @@ import Foundation
 // core was Swift. Every rule behind these lives in `crates/sheaves-core`; this file
 // only renames, and adds the conformances SwiftUI wants.
 
-public typealias HarvestCredentials = Credentials
-
-public extension Credentials {
-    /// The core trims whitespace pasted around either value when it connects.
-    init(accountID: String, token: String) {
-        self.init(accountId: accountID, token: token)
-    }
-
-    var accountID: String { accountId }
-}
+// `Credentials` is the core's: a Kimai server's address and an API token. The
+// core trims whitespace pasted around either value when it connects.
 
 extension TrackedEntry: Identifiable {}
 
@@ -30,7 +22,7 @@ public extension TrackedEntry {
 }
 
 public extension EntryId {
-    var serverID: Int64? { harvestId() }
+    var serverID: Int64? { kimaiId() }
 }
 
 extension TimerTarget: Identifiable {
@@ -62,10 +54,6 @@ public extension ProjectBudget {
     /// How much of the budget is used, 0…1, clamped so an overrun draws a full bar.
     var fractionUsed: Double { used() }
     var isRunningLow: Bool { runningLow() }
-}
-
-public extension HarvestUser {
-    var name: String { displayName() }
 }
 
 public extension Absence {
@@ -112,8 +100,9 @@ public extension Activity {
 }
 
 public extension HoursFormat {
-    init(company: HarvestCompany?) {
-        self = hoursFormatOf(timeFormat: company?.timeFormat)
+    /// The core decides the format; this only asks.
+    init(account: Account?) {
+        self = hoursFormat(account: account)
     }
 }
 

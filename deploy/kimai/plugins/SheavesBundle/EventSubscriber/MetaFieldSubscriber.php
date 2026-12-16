@@ -23,6 +23,18 @@ final class MetaFieldSubscriber implements EventSubscriberInterface
     /** The id of the Harvest time entry this timesheet was imported from. */
     public const HARVEST_ID = 'harvest_id';
 
+    /** The id the Sheaves app made for this timesheet before creating it. */
+    public const CREATE_ID = 'sheaves_create_id';
+
+    /** The ids of the last updates and stops applied to this timesheet, as JSON. */
+    public const CHANGES = 'sheaves_changes';
+
+    /** Which Sheaves machine set this timesheet's end, and to what, as JSON. */
+    public const END = 'sheaves_end';
+
+    /** Every field Sheaves keeps. */
+    public const ALL = [self::PRESENCE, self::HARVEST_ID, self::CREATE_ID, self::CHANGES, self::END];
+
     public static function getSubscribedEvents(): array
     {
         return [TimesheetMetaDefinitionEvent::class => ['onTimesheetMeta', 200]];
@@ -30,7 +42,7 @@ final class MetaFieldSubscriber implements EventSubscriberInterface
 
     public function onTimesheetMeta(TimesheetMetaDefinitionEvent $event): void
     {
-        foreach ([self::PRESENCE, self::HARVEST_ID] as $name) {
+        foreach (self::ALL as $name) {
             $meta = (new TimesheetMeta())
                 ->setName($name)
                 ->setType(HiddenType::class)

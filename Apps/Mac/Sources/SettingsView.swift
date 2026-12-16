@@ -7,7 +7,7 @@ struct SettingsView: View {
     @Environment(HotKeyPreference.self) private var hotKeys
     @Environment(LoginItemPreference.self) private var loginItem
 
-    @State private var accountID = ""
+    @State private var server = ""
     @State private var token = ""
     @State private var isConnecting = false
     @State private var errorMessage: String?
@@ -39,9 +39,9 @@ struct SettingsView: View {
 
     private var connectSection: some View {
         Section {
-            TextField("Account ID", text: $accountID)
-                .textContentType(.username)
-            SecureField("Personal Access Token", text: $token)
+            TextField("Server", text: $server, prompt: Text("https://kimai.example.com"))
+                .textContentType(.URL)
+            SecureField("API Token", text: $token)
 
             if let errorMessage {
                 Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
@@ -50,11 +50,10 @@ struct SettingsView: View {
             }
 
             HStack {
-                Link("Create a token…", destination: URL(string: "https://id.getharvest.com/developers")!)
                 Spacer()
                 Button(isConnecting ? "Connecting…" : "Connect") { connect() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(isConnecting || accountID.isEmpty || token.isEmpty)
+                    .disabled(isConnecting || server.isEmpty || token.isEmpty)
             }
             .confirmationDialog(
                 "Discard changes made under another account?",
@@ -68,28 +67,28 @@ struct SettingsView: View {
                 Button("Discard and Connect", role: .destructive) { connect(discardingUnsentChanges: true) }
                 Button("Cancel", role: .cancel) {}
             } message: { count in
-                Text("\(count.formatted()) change\(count == 1 ? " has" : "s have") not reached Harvest yet, and \(count == 1 ? "was" : "were") made under a different account or user than this token belongs to. To send \(count == 1 ? "it" : "them"), cancel and connect with a token for that account instead.")
+                Text("\(count.formatted()) change\(count == 1 ? " has" : "s have") not reached the server yet, and \(count == 1 ? "was" : "were") made on another server or by another user than this token belongs to. To send \(count == 1 ? "it" : "them"), cancel and connect with a token for that server and user instead.")
             }
         } header: {
-            Text("Harvest")
+            Text("Kimai")
         } footer: {
-            Text("Create a personal access token at id.getharvest.com/developers. The page shows the token and the account IDs it can reach. Sheaves stores the token in your Keychain and sends it only to api.harvestapp.com.")
+            Text("Create an API token in Kimai, under your profile’s API settings. Sheaves stores the token in your Keychain and sends it only to the server named here.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
     }
 
     private var connectedSection: some View {
-        Section("Harvest") {
-            LabeledContent("Account", value: tracker.company?.name ?? "—")
-            LabeledContent("Signed in as", value: tracker.user?.name ?? "—")
-            LabeledContent("Projects", value: "\(tracker.targets.count.formatted()) task assignments")
+        Section("Kimai") {
+            LabeledContent("Server", value: tracker.account?.server ?? "—")
+            LabeledContent("Signed in as", value: tracker.account?.name ?? "—")
+            LabeledContent("Projects", value: "\(tracker.targets.count.formatted()) project and activity pairs")
             HStack {
                 Spacer()
                 Button("Disconnect…", role: .destructive) { isConfirmingDisconnect = true }
             }
             .confirmationDialog(
-                "Disconnect from Harvest?",
+                "Disconnect from Kimai?",
                 isPresented: $isConfirmingDisconnect,
                 titleVisibility: .visible
             ) {
@@ -100,7 +99,7 @@ struct SettingsView: View {
             } message: {
                 Text(
                     tracker.pendingCount > 0
-                        ? "\(tracker.pendingCount.formatted()) change\(tracker.pendingCount == 1 ? " has" : "s have") not reached Harvest yet and will be discarded along with the token."
+                        ? "\(tracker.pendingCount.formatted()) change\(tracker.pendingCount == 1 ? " has" : "s have") not reached the server yet and will be discarded along with the token."
                         : "The token will be removed from your Keychain. Cached entries are cleared."
                 )
             }
@@ -185,7 +184,7 @@ struct SettingsView: View {
         Task {
             do {
                 try await tracker.connect(
-                    HarvestCredentials(accountID: accountID, token: token),
+                    Credentials(server: server, token: token),
                     discardingUnsentChanges: discardingUnsentChanges
                 )
                 token = ""

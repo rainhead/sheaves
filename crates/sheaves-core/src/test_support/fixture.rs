@@ -1,295 +1,256 @@
-//! Harvest responses for tests, copied from the Swift suite's fixtures so both
-//! suites check the same JSON.
+//! A Kimai server with a small account on it, and machines that use it.
+//!
+//! The server is a [`FakeKimai`]. Each [`Machine`] is one copy of Sheaves: a
+//! tracker with its own clock, its own files, and its own connection to the
+//! server, which a test can cut. Two machines on one server act out what happens
+//! between the Mac and Hostess.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use async_trait::async_trait;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 
 use crate::calendar_date::CalendarDate;
-use crate::client::Credentials;
+use crate::clock::{Clock, ManualClock};
+use crate::credentials::{Login, MemoryCredentialStore};
+use crate::fake_kimai::{
+    FAKE_TOKEN, FakeActivity, FakeCustomer, FakeKimai, FakeProject, FakeTimesheet,
+};
+use crate::kimai::{Credentials, KimaiClient, ServerError};
+use crate::models::{Reference, offset_by};
+use crate::queue::MutationQueue;
+use crate::snapshot::SnapshotStore;
+use crate::tracked_entry::TimerTarget;
+use crate::tracker::TimeTracker;
+use crate::transport::{Request, Response, Transport};
+
+pub const SERVER: &str = "https://kimai.test";
+pub const ZONE: &str = "America/Los_Angeles";
+
+pub fn zone() -> TimeZone {
+    TimeZone::get(ZONE).unwrap()
+}
+
+/// 09:00 on Tuesday 15 December 2026, in Los Angeles.
+pub fn nine() -> Timestamp {
+    "2026-12-15T17:00:00Z".parse().unwrap()
+}
+
+/// `minutes` after nine.
+pub fn at(minutes: f64) -> Timestamp {
+    offset_by(nine(), minutes * 60.0)
+}
+
+pub fn today() -> CalendarDate {
+    CalendarDate::new(2026, 12, 15)
+}
 
 pub fn credentials() -> Credentials {
-    Credentials::new("12345", "sekrit")
+    Credentials::new(SERVER, FAKE_TOKEN)
 }
 
-/// Fixtures date themselves to today. Pinning a literal date would quietly break
-/// every test that compares against the tracker's day, one day after it was written.
-pub fn today() -> CalendarDate {
-    CalendarDate::of(jiff::Timestamp::now(), &jiff::tz::TimeZone::system())
+pub fn clock(now: Timestamp) -> Arc<ManualClock> {
+    Arc::new(ManualClock::new(now, zone()))
 }
 
-pub fn time_entry() -> String {
-    r#"{
-  "id": 636709355,
-  "spent_date": "{today}",
-  "user": { "id": 1782959, "name": "Kim Allen" },
-  "client": { "id": 5735774, "name": "ABC Corp" },
-  "project": { "id": 14307913, "name": "Marketing Website" },
-  "task": { "id": 8083365, "name": "Graphic Design" },
-  "hours": 2.11,
-  "hours_without_timer": 2.11,
-  "rounded_hours": 2.25,
-  "notes": "Adding CSS styling",
-  "is_locked": false,
-  "locked_reason": null,
-  "is_closed": false,
-  "approval_status": "unsubmitted",
-  "is_billed": false,
-  "timer_started_at": null,
-  "started_time": "3:00pm",
-  "ended_time": "5:00pm",
-  "is_running": false,
-  "billable": true,
-  "budgeted": true,
-  "billable_rate": 100.0,
-  "cost_rate": 50.0,
-  "created_at": "2026-08-29T22:44:36Z",
-  "updated_at": "2026-08-29T22:48:56Z"
-}"#
-    .replace("{today}", &today().to_string())
+pub const WEBSITE: i64 = 1;
+pub const SUPPORT: i64 = 2;
+/// A project with nothing on it that a timer may start on.
+pub const ARCHIVE: i64 = 3;
+pub const DEVELOPMENT: i64 = 10;
+pub const DESIGN: i64 = 11;
+pub const MEETINGS: i64 = 20;
+
+/// The account: customer "Acme" with projects Website (activities Development and
+/// Design, a 100-hour budget) and Support (global activity Meetings, a monthly
+/// budget of $1,000 at $100 an hour), and a hidden project Archive.
+pub fn server(server_clock: Arc<ManualClock>) -> Arc<FakeKimai> {
+    let fake = FakeKimai::new(server_clock);
+    fake.add_customer(FakeCustomer {
+        id: 1,
+        name: "Acme".to_string(),
+        currency: "USD".to_string(),
+        visible: true,
+    });
+    for (id, name, visible, global, budget, time_budget, monthly) in [
+        (WEBSITE, "Website", true, false, 0.0, 360_000, false),
+        (SUPPORT, "Support", true, true, 1000.0, 0, true),
+        (ARCHIVE, "Archive", false, true, 0.0, 0, false),
+    ] {
+        fake.add_project(FakeProject {
+            id,
+            name: name.to_string(),
+            customer: 1,
+            visible,
+            global_activities: global,
+            budget,
+            time_budget,
+            budget_type: monthly.then(|| "month".to_string()),
+            hourly_rate: 100.0,
+        });
+    }
+    for (id, name, project) in [
+        (DEVELOPMENT, "Development", Some(WEBSITE)),
+        (DESIGN, "Design", Some(WEBSITE)),
+        (MEETINGS, "Meetings", None),
+    ] {
+        fake.add_activity(FakeActivity {
+            id,
+            name: name.to_string(),
+            project,
+            visible: true,
+        });
+    }
+    fake
 }
 
-pub fn running_time_entry() -> String {
-    r#"{
-  "id": 636708906,
-  "spent_date": "{today}",
-  "user": { "id": 1782959, "name": "Kim Allen" },
-  "client": { "id": 5735776, "name": "123 Industries" },
-  "project": { "id": 14308069, "name": "Online Store - Phase 1" },
-  "task": { "id": 8083366, "name": "Programming" },
-  "hours": 1.5,
-  "hours_without_timer": 1.0,
-  "notes": null,
-  "is_locked": false,
-  "locked_reason": null,
-  "is_billed": false,
-  "timer_started_at": "2026-08-29T14:30:00Z",
-  "started_time": "2:30pm",
-  "ended_time": null,
-  "is_running": true,
-  "billable": true,
-  "created_at": "2026-08-29T14:30:00Z",
-  "updated_at": "2026-08-29T14:30:00Z"
-}"#
-    .replace("{today}", &today().to_string())
+pub fn website_development() -> TimerTarget {
+    TimerTarget {
+        project: Reference::new(WEBSITE, "Website"),
+        task: Reference::new(DEVELOPMENT, "Development"),
+        client: Some(Reference::new(1, "Acme")),
+    }
 }
 
-pub const PROJECT_ASSIGNMENTS_PAGE: &str = r#"{
-  "project_assignments": [
-    {
-      "id": 130403296,
-      "is_project_manager": true,
-      "is_active": true,
-      "use_default_rates": true,
-      "budget": null,
-      "created_at": "2026-06-26T21:52:18Z",
-      "updated_at": "2026-06-26T21:52:18Z",
-      "hourly_rate": 100.0,
-      "project": { "id": 14308069, "name": "Online Store - Phase 1", "code": "OS1" },
-      "client": { "id": 5735776, "name": "123 Industries" },
-      "task_assignments": [
-        {
-          "id": 155505016,
-          "billable": true,
-          "is_active": true,
-          "created_at": "2026-06-26T21:52:18Z",
-          "updated_at": "2026-06-26T21:52:18Z",
-          "hourly_rate": 100.0,
-          "budget": null,
-          "task": { "id": 8083365, "name": "Graphic Design" }
-        },
-        {
-          "id": 155505017,
-          "billable": true,
-          "is_active": false,
-          "created_at": "2026-06-26T21:52:18Z",
-          "updated_at": "2026-06-26T21:52:18Z",
-          "hourly_rate": 100.0,
-          "budget": null,
-          "task": { "id": 8083366, "name": "Retired Task" }
+pub fn website_design() -> TimerTarget {
+    TimerTarget {
+        project: Reference::new(WEBSITE, "Website"),
+        task: Reference::new(DESIGN, "Design"),
+        client: Some(Reference::new(1, "Acme")),
+    }
+}
+
+pub fn support_meetings() -> TimerTarget {
+    TimerTarget {
+        project: Reference::new(SUPPORT, "Support"),
+        task: Reference::new(MEETINGS, "Meetings"),
+        client: Some(Reference::new(1, "Acme")),
+    }
+}
+
+/// An entry of the fake server's user on `target`, from `begin` to `end`, for
+/// [`FakeKimai::insert`].
+pub fn timesheet(
+    fake: &FakeKimai,
+    target: &TimerTarget,
+    notes: &str,
+    begin: Timestamp,
+    end: Option<Timestamp>,
+) -> FakeTimesheet {
+    FakeTimesheet {
+        id: 0,
+        user: fake.user_id(),
+        project: target.project.id,
+        activity: target.task.id,
+        begin,
+        end,
+        description: notes.to_string(),
+        exported: false,
+        billable: true,
+        tags: Vec::new(),
+        meta: Default::default(),
+    }
+}
+
+/// One machine's connection to the server, which a test can cut.
+pub struct Link {
+    server: Arc<dyn Transport>,
+    cut: AtomicBool,
+}
+
+impl Link {
+    pub fn new(server: Arc<dyn Transport>) -> Arc<Self> {
+        Arc::new(Self {
+            server,
+            cut: AtomicBool::new(false),
+        })
+    }
+
+    pub fn cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+    }
+
+    pub fn mend(&self) {
+        self.cut.store(false, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl Transport for Link {
+    async fn send(&self, request: Request) -> Result<Response, ServerError> {
+        if self.cut.load(Ordering::SeqCst) {
+            return Err(ServerError::Network {
+                reason: "The Internet connection appears to be offline.".to_string(),
+            });
         }
-      ]
-    },
-    {
-      "id": 130403297,
-      "is_project_manager": false,
-      "is_active": false,
-      "use_default_rates": true,
-      "budget": null,
-      "created_at": "2026-06-26T21:52:18Z",
-      "updated_at": "2026-06-26T21:52:18Z",
-      "hourly_rate": 100.0,
-      "project": { "id": 14307913, "name": "Archived Project", "code": "" },
-      "client": { "id": 5735774, "name": "ABC Corp" },
-      "task_assignments": []
+        self.server.send(request).await
     }
-  ],
-  "per_page": 2000,
-  "total_pages": 1,
-  "total_entries": 2,
-  "next_page": null,
-  "previous_page": null,
-  "page": 1
-}"#;
-
-pub const CLIENTS_PAGE: &str = r#"{
-  "clients": [
-    { "id": 5735776, "name": "123 Industries", "is_active": true, "currency": "EUR" },
-    { "id": 5735774, "name": "ABC Corp", "is_active": true, "currency": "USD" }
-  ],
-  "per_page": 2000, "total_pages": 1, "total_entries": 2,
-  "next_page": null, "previous_page": null, "page": 1
-}"#;
-
-pub const COMPANY: &str = r#"{
-  "base_uri": "https://acme.harvestapp.com",
-  "full_domain": "acme.harvestapp.com",
-  "name": "Acme",
-  "is_active": true,
-  "week_start_day": "Monday",
-  "wants_timestamp_timers": false,
-  "time_format": "hours_minutes",
-  "date_format": "%m/%d/%Y",
-  "plan_type": "sponsored",
-  "clock": "12h",
-  "decimal_symbol": ".",
-  "thousands_separator": ",",
-  "color_scheme": "orange",
-  "weekly_capacity": 126000,
-  "expense_feature": true,
-  "invoice_feature": true,
-  "estimate_feature": true,
-  "approval_feature": true
-}"#;
-
-pub const PROJECT_BUDGET_PAGE: &str = r#"{
-  "results": [
-    {
-      "client_id": 5735776,
-      "client_name": "123 Industries",
-      "project_id": 14308069,
-      "project_name": "Online Store - Phase 1",
-      "project_code": "OS1",
-      "budget_is_monthly": false,
-      "budget_by": "project",
-      "is_active": true,
-      "budget": 40.0,
-      "budget_spent": 32.0,
-      "budget_remaining": 8.0
-    },
-    {
-      "client_id": 5735774,
-      "client_name": "ABC Corp",
-      "project_id": 14307913,
-      "project_name": "Marketing Website",
-      "project_code": "",
-      "budget_is_monthly": false,
-      "budget_by": "none",
-      "is_active": true,
-      "budget": null,
-      "budget_spent": null,
-      "budget_remaining": null
-    },
-    {
-      "client_id": 5735774,
-      "client_name": "ABC Corp",
-      "project_id": 14307915,
-      "project_name": "Retainer",
-      "project_code": "",
-      "budget_is_monthly": true,
-      "budget_by": "task_fees",
-      "is_active": true,
-      "budget": null,
-      "budget_spent": null,
-      "budget_remaining": null
-    }
-  ],
-  "per_page": 2000,
-  "total_pages": 1,
-  "total_entries": 3,
-  "next_page": null,
-  "previous_page": null,
-  "page": 1
-}"#;
-
-pub const MONETARY_BUDGET_PAGE: &str = r#"{
-  "results": [
-    {
-      "client_id": 5735776,
-      "client_name": "123 Industries",
-      "project_id": 14308069,
-      "project_name": "Online Store - Phase 1",
-      "project_code": "OS1",
-      "budget_is_monthly": false,
-      "budget_by": "project_cost",
-      "is_active": true,
-      "budget": 40.0,
-      "budget_spent": 32.0,
-      "budget_remaining": 8.0
-    }
-  ],
-  "per_page": 2000, "total_pages": 1, "total_entries": 1,
-  "next_page": null, "previous_page": null, "page": 1
-}"#;
-
-pub const NO_PROJECT_BUDGETS_PAGE: &str = r#"{
-  "results": [
-    {
-      "client_id": 5735776,
-      "client_name": "123 Industries",
-      "project_id": 14308069,
-      "project_name": "Online Store - Phase 1",
-      "project_code": "OS1",
-      "budget_is_monthly": false,
-      "budget_by": "none",
-      "is_active": true,
-      "budget": null,
-      "budget_spent": null,
-      "budget_remaining": null
-    }
-  ],
-  "per_page": 2000,
-  "total_pages": 1,
-  "total_entries": 1,
-  "next_page": null,
-  "previous_page": null,
-  "page": 1
-}"#;
-
-pub const CURRENT_USER: &str = r#"{
-  "id": 1782959,
-  "first_name": "Kim",
-  "last_name": "Allen",
-  "email": "kim@acme.example",
-  "telephone": "",
-  "timezone": "Eastern Time (US & Canada)",
-  "is_active": true,
-  "created_at": "2026-06-26T20:41:00Z",
-  "updated_at": "2026-06-26T21:23:36Z"
-}"#;
-
-pub fn time_entries_page(
-    entries: &[String],
-    next_page: Option<i64>,
-    page: i64,
-    total_pages: i64,
-    next_link: Option<&str>,
-) -> String {
-    let next_page = next_page.map_or("null".to_string(), |page| page.to_string());
-    let next_link = next_link.map_or("null".to_string(), |link| format!("\"{link}\""));
-    format!(
-        r#"{{
-  "time_entries": [{entries}],
-  "per_page": 2000,
-  "total_pages": {total_pages},
-  "total_entries": {count},
-  "next_page": {next_page},
-  "previous_page": null,
-  "page": {page},
-  "links": {{ "next": {next_link} }}
-}}"#,
-        entries = entries.join(","),
-        count = entries.len(),
-    )
 }
 
-/// A single page holding `entries`.
-pub fn entries_page(entries: &[String]) -> String {
-    time_entries_page(entries, None, 1, 1, None)
+/// One copy of Sheaves, signed in to the server.
+pub struct Machine {
+    pub tracker: TimeTracker,
+    pub clock: Arc<ManualClock>,
+    pub link: Arc<Link>,
+    pub credentials: Arc<MemoryCredentialStore>,
+    pub directory: tempfile::TempDir,
+}
+
+impl Machine {
+    /// A machine signed in as the fake server's user, its clock at `now`.
+    pub fn new(server: Arc<dyn Transport>, now: Timestamp) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        Self::in_directory(server, now, directory, Some(2))
+    }
+
+    /// A machine using the files in `directory`, as a relaunch would. `user_id`
+    /// is the user the stored login names.
+    pub fn in_directory(
+        server: Arc<dyn Transport>,
+        now: Timestamp,
+        directory: tempfile::TempDir,
+        user_id: Option<i64>,
+    ) -> Self {
+        let clock = clock(now);
+        let link = Link::new(server);
+        let credentials = Arc::new(MemoryCredentialStore::new(Some(Login {
+            credentials: credentials(),
+            user_id,
+        })));
+        let as_clock: Arc<dyn Clock> = clock.clone();
+        let tracker = TimeTracker::new(
+            KimaiClient::new(Some(self::credentials()), link.clone(), 0.0),
+            credentials.clone(),
+            SnapshotStore::new(directory.path().join("cache.json")),
+            MutationQueue::open(directory.path().join("queue.json"), as_clock.clone()),
+            as_clock,
+        );
+        Self {
+            tracker,
+            clock,
+            link,
+            credentials,
+            directory,
+        }
+    }
+
+    /// Reads the stored login and syncs, as a launch does.
+    pub async fn launch(&self) {
+        self.tracker.bootstrap().await;
+    }
+
+    /// The queue file, opened afresh, to see what was left unsent.
+    pub fn queue(&self) -> MutationQueue {
+        MutationQueue::open(
+            self.directory.path().join("queue.json"),
+            self.clock.clone() as Arc<dyn Clock>,
+        )
+    }
+
+    /// Moves this machine's clock to `now`.
+    pub fn set(&self, now: Timestamp) {
+        self.clock.set(now);
+    }
 }

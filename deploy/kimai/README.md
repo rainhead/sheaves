@@ -50,11 +50,24 @@ use an admin token kept in `~/.config/kimai/curlrc`.
 
 ## Settings that must not change
 
-Set in [`local.yaml`](local.yaml), and don't override them under System > Settings:
+Set in [`local.yaml`](local.yaml). Don't change them under System > Settings or
+System > Roles: a value saved there is kept in the database and overrides the
+file. Sheaves checks the most important ones when it signs in, and warns.
 
 - **Rounding stays off.** Kimai's default rounds each entry to the minute, which
   adds time every time Sheaves resumes a timer.
-- **Overlapping entries stay allowed.** Editing a total in Sheaves can make one.
+- **Overlapping entries stay allowed.** Sheaves sends each machine's runs as
+  they happened and marks overlaps for Peter to fix.
+- **Entries may end in the future, have no length, and run past a project's
+  budget,** and only one timer runs at a time. Otherwise Kimai refuses a stop
+  that Sheaves has no way to resend.
+- **The ordinary user role can see budgets, what entries earn, and the weekly
+  hours.** Sheaves signs in as `peter`, and without these the API quietly leaves
+  those fields out.
+
+The [Sheaves plugin](plugins/SheavesBundle) adds custom fields to timesheets:
+the presence board, the Harvest id of an imported entry, and the id Sheaves
+made for an entry before creating it (from the `X-Sheaves-Create-Id` header).
 
 Invoice numbers continue from Harvest's last one: under System > Settings >
 Invoices, the number format is `{c+N}`, where N is Harvest's last invoice number.
@@ -75,6 +88,13 @@ deploy/kimai/kimai check-dump kimai.sql   # loads it into a throwaway MySQL and 
 ```
 
 A dump holds the API tokens in plain text, so keep it private.
+
+## Security fixes
+
+The image installs Debian's security fixes when it is built. To pick up ones
+published since, rebuild without Docker's cache and restart:
+`kimai build --no-cache`, then `kimai up`. Fixes to Kimai's own PHP libraries
+come with Kimai's releases; see below.
 
 ## Upgrading
 

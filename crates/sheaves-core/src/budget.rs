@@ -1,13 +1,15 @@
-//! Project budgets, from Harvest's budget report.
+//! Project budgets, and how much of each is spent.
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::models::PaginatedItem;
-
-/// What a project's budget is measured in, per Harvest's `budget_by`.
+/// What a project's budget is measured in.
 ///
-/// The distinction that matters here is hours against money: it decides how the
-/// figures are formatted, and money is the case a token may not be allowed to read.
+/// Kimai gives a project a time budget, a money budget, or both, and Sheaves shows
+/// the time budget when there are both: so only `Project` (hours) and
+/// `ProjectCost` (money) are made now. The others are the rest of Harvest's
+/// `budget_by`, which the shells still name until phase 5 of the move to Kimai.
+/// The distinction that matters is hours against money: it decides how the
+/// figures are formatted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, uniffi::Enum)]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetBasis {
@@ -47,18 +49,18 @@ impl<'de> Deserialize<'de> for BudgetBasis {
     }
 }
 
-/// One project's budget, as `GET /v2/reports/project_budget` reports it.
+/// One project's budget and how much of it is spent. Kimai reports the budget;
+/// the tracker adds up what is spent from the project's entries.
 ///
-/// Every figure is optional because Harvest omits them in two situations that look
-/// identical from here: a project with no budget at all, and a monetary budget that
-/// only administrators and managers with the billable-rates permission may read.
-/// `has_readable_budget` collapses both into the one question the UI asks.
+/// Every figure is optional, so that a project with no budget and a budget whose
+/// figures can't be read look the same to the shells: `has_readable_budget`
+/// collapses both into the one question the UI asks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, uniffi::Record)]
 pub struct ProjectBudget {
     pub project_id: i64,
     pub project_name: String,
-    /// Kept so a monetary budget can be joined to its client's currency, which is
-    /// the only place Harvest reports one.
+    /// Kept so a monetary budget can be joined to its customer's currency, which
+    /// is the only place Kimai records one.
     pub client_id: Option<i64>,
     pub client_name: Option<String>,
     pub is_active: bool,
@@ -85,7 +87,7 @@ pub enum BudgetFigure {
     /// An amount of money. `currency` is `None` when the client's currency is
     /// unknown, and the amount is then shown as a bare number.
     ///
-    /// Harvest names no currency anywhere a budget appears, so falling back to the
+    /// Kimai names a currency only on the customer, so falling back to the
     /// locale's currency would render a EUR budget as `$2,400` for anyone with a US
     /// machine: wrong, and wrong in a way that looks perfectly reasonable. An
     /// unlabelled number is merely incomplete.
@@ -184,10 +186,6 @@ impl ProjectBudget {
     }
 }
 
-impl PaginatedItem for ProjectBudget {
-    const PAGE_KEY: &'static str = "results";
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,9 +203,9 @@ mod tests {
         }
     }
 
-    /// Harvest can add a `budget_by` value at any time, and there is no unit Sheaves
-    /// could render one in. Reading it as "no budget" hides it; guessing shows a
-    /// number in the wrong unit.
+    /// A saved snapshot can name a basis this version doesn't know, and there is
+    /// no unit Sheaves could render it in. Reading it as "no budget" hides it;
+    /// guessing shows a number in the wrong unit.
     #[test]
     fn unknown_basis() {
         let json = r#"{
@@ -280,8 +278,8 @@ mod tests {
         );
     }
 
-    /// The bug this exists to prevent: Harvest names no currency anywhere a budget
-    /// appears, so formatting money in the device's locale renders a European
+    /// The bug this exists to prevent: a budget names no currency of its own, so
+    /// formatting money in the device's locale renders a European
     /// client's budget in dollars for anyone with a US machine.
     #[test]
     fn honours_foreign_currency() {

@@ -1,16 +1,21 @@
-//! The Harvest login, kept in the desktop's keyring through the Secret Service.
+//! The Kimai login, kept in the desktop's keyring through the Secret Service.
 
 use serde::{Deserialize, Serialize};
-use sheaves_core::client::Credentials;
 use sheaves_core::credentials::{CredentialError, CredentialStore, Login};
+use sheaves_core::kimai::Credentials;
 
-/// The attributes the login is stored under, which is how it is found again.
-const ATTRIBUTES: [(&str, &str); 1] = [("application", "com.rainhead.Sheaves")];
+/// The attributes the login is stored under, which is how it is found again. The
+/// Harvest era's login has only the first, so a search for both never finds it:
+/// it stays, unread, until the switch-over has drained its queue.
+const ATTRIBUTES: [(&str, &str); 2] = [
+    ("application", "com.rainhead.Sheaves"),
+    ("service", "kimai"),
+];
 
 /// What is stored as the secret: the login, as JSON.
 #[derive(Serialize, Deserialize)]
 struct Stored {
-    account_id: String,
+    server: String,
     token: String,
     user_id: Option<i64>,
 }
@@ -85,14 +90,14 @@ impl CredentialStore for Keyring {
                 message: format!("The login in the keyring could not be read: {error}"),
             })?;
         Ok(Some(Login {
-            credentials: Credentials::new(stored.account_id, stored.token),
+            credentials: Credentials::new(stored.server, stored.token),
             user_id: stored.user_id,
         }))
     }
 
     fn write(&self, login: Login) -> Result<(), CredentialError> {
         let secret = serde_json::to_vec(&Stored {
-            account_id: login.credentials.account_id,
+            server: login.credentials.server,
             token: login.credentials.token,
             user_id: login.user_id,
         })
@@ -100,7 +105,7 @@ impl CredentialStore for Keyring {
         Self::run(async move |keyring| {
             unlocked(&keyring).await?;
             keyring
-                .create_item("Sheaves: Harvest login", &ATTRIBUTES, secret, true)
+                .create_item("Sheaves: Kimai login", &ATTRIBUTES, secret, true)
                 .await
         })
     }

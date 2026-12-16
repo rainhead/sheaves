@@ -173,7 +173,7 @@ struct QuickEntryView: View {
                     Text(running.target.projectLabel).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text(running.hours(asOf: tracker.now).formattedHours(HoursFormat(company: tracker.company)))
+                Text(running.hours(asOf: tracker.now).formattedHours(HoursFormat(account: tracker.account)))
                     .font(.callout.monospacedDigit())
                 Button("Stop") {
                     Task { await tracker.stopRunning() }
@@ -185,7 +185,7 @@ struct QuickEntryView: View {
             // The total is the panel's day's, which is today's only when the
             // panel shows today.
             Text(tracker.isToday
-                ? "Nothing running · \(tracker.totalHours.formattedHours(HoursFormat(company: tracker.company))) today"
+                ? "Nothing running · \(tracker.totalHours.formattedHours(HoursFormat(account: tracker.account))) today"
                 : "Nothing running")
                 .font(.callout)
                 .foregroundStyle(.secondary)

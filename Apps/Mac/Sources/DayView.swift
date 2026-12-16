@@ -38,7 +38,7 @@ struct DayView: View {
     }
     @FocusState private var isPanelFocused: Bool
 
-    private var format: HoursFormat { HoursFormat(company: tracker.company) }
+    private var format: HoursFormat { HoursFormat(account: tracker.account) }
 
     /// The projects the search leaves showing; all of them while it is empty.
     private var projects: [ProjectTargets] { tracker.orderedProjects.matching(searchText) }

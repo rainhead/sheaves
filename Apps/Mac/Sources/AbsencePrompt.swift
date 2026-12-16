@@ -127,7 +127,7 @@ struct AbsencePromptView: View {
 
     @State private var isChoosingTarget = false
 
-    private var format: HoursFormat { HoursFormat(company: tracker.company) }
+    private var format: HoursFormat { HoursFormat(account: tracker.account) }
     private var awayHours: Double { absence.duration / 3600 }
     private var trimmedHours: Double? { absence.trimmedHours(for: entry) }
 

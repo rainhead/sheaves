@@ -1,5 +1,10 @@
 //! The application's model: what is on the clock, what happened today, and what
-//! Sheaves still owes Harvest.
+//! Sheaves still owes the Kimai server.
+//!
+//! Kimai keeps each run of a timer as an entry of its own. The tracker holds the
+//! visible day's runs, and the rows the apps show are built from them by
+//! [`rows`]: each action an app takes on a row becomes changes to its runs.
+//! `docs/kimai-port.md` (phase 3) is the design.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -7,22 +12,27 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use jiff::Timestamp;
+use jiff::civil::Time;
+use jiff::tz::TimeZone;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::absence::{Absence, AbsenceResolution};
-use crate::budget::ProjectBudget;
-use crate::calendar_date::CalendarDate;
-use crate::client::{Credentials, HarvestClient, HarvestError};
+use crate::budget::{BudgetBasis, ProjectBudget};
+use crate::calendar_date::{CalendarDate, Weekday};
 use crate::clock::Clock;
 use crate::credentials::{CredentialError, CredentialStore, Login};
-use crate::models::ExternalReference;
-use crate::models::{HarvestCompany, HarvestUser, TimeEntry, seconds_between};
+use crate::kimai::{
+    self, Credentials, Customer, KimaiClient, Project, ServerError, Timesheet, TimesheetQuery,
+    User, fields, server_key,
+};
+use crate::models::{Reference, offset_by, seconds_between};
 use crate::peers::board::Board;
 use crate::peers::{Interval, Noticeboard, Peers, Posted};
-use crate::queue::{Mutation, MutationQueue, Owner, StoppedRun};
+use crate::queue::{LOGGED_TAG, Mutation, MutationQueue, Owner, whole_second};
 use crate::snapshot::{CachedSnapshot, SnapshotStore};
 use crate::tracked_entry::{
-    EntryId, ProjectTargets, TimerTarget, TrackedEntry, group_by_project, timer_targets,
+    EntryId, ProjectTargets, Run, TimerTarget, TrackedEntry, group_by_project, rows,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -70,6 +80,41 @@ pub enum PowerState {
     LowPower,
 }
 
+/// Who is signed in, on which server, and the settings Sheaves takes from them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, uniffi::Record)]
+pub struct Account {
+    pub user_id: i64,
+    /// What to call the user: their alias in Kimai, or their user name.
+    pub name: String,
+    /// The server's address, as signed in with.
+    pub server: String,
+    /// The user's time zone in Kimai, an IANA name. Kimai files an entry under the
+    /// day it starts on in this zone, so "today" is today there.
+    pub time_zone: String,
+    pub week_start: Weekday,
+    /// The hours the user means to work in a week, or 0 when Kimai doesn't say.
+    pub weekly_capacity_hours: f64,
+}
+
+impl Account {
+    pub fn of(user: &User, server: &str) -> Self {
+        Self {
+            user_id: user.id,
+            name: user.display_name().to_string(),
+            server: server.to_string(),
+            time_zone: user.timezone.clone(),
+            week_start: user.first_weekday().unwrap_or(Weekday::Monday),
+            weekly_capacity_hours: user.weekly_capacity_seconds() as f64 / 3600.0,
+        }
+    }
+
+    /// The account's zone, or `fallback` when Kimai names one this machine
+    /// doesn't know.
+    pub fn zone(&self, fallback: TimeZone) -> TimeZone {
+        TimeZone::get(&self.time_zone).unwrap_or(fallback)
+    }
+}
+
 /// Everything a shell draws, as one value. A shell receives a fresh copy each time
 /// anything in it changes.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -77,19 +122,18 @@ pub struct TrackerState {
     /// Counts changes, so a shell receiving states out of order can keep the newest.
     pub revision: u64,
     pub connection: Connection,
-    pub user: Option<HarvestUser>,
-    pub company: Option<HarvestCompany>,
+    pub account: Option<Account>,
     pub targets: Vec<TimerTarget>,
+    /// The visible day's rows, with a running timer's row whatever its day.
     pub entries: Vec<TrackedEntry>,
     pub recent_targets: Vec<TimerTarget>,
-    /// Ranked by what the user has actually logged in Harvest, best first.
+    /// Ranked by what the user has actually logged, best first.
     pub frequent_targets: Vec<TimerTarget>,
     pub day: CalendarDate,
     pub today: CalendarDate,
     pub last_synced_at: Option<Timestamp>,
     pub pending_count: u32,
-    /// Budgets for the projects that have one this token may read, keyed by project
-    /// id. Permanently empty on accounts with none.
+    /// Budgets for the projects that have one, keyed by project id.
     pub budgets: HashMap<i64, ProjectBudget>,
     /// Advances while the tracker ticks, so durations stay live.
     pub now: Timestamp,
@@ -190,13 +234,12 @@ impl TrackerState {
     }
 
     /// Targets in the order worth offering them: what was started in this app most
-    /// recently, then what the user actually logs in Harvest, then the rest.
+    /// recently, then what the user actually logs, then the rest.
     ///
-    /// Harvest hands back every task assigned to every project, alphabetically,
-    /// which buries the two or three things someone does daily under ones they have
-    /// never touched.
+    /// The server lists every activity of every project, which buries the two or
+    /// three things someone does daily under ones they have never touched.
     pub fn ordered_targets(&self) -> Vec<TimerTarget> {
-        // Only offer pairs still assigned to the user; history outlives assignments.
+        // Only offer pairs a timer may still start on; history outlives projects.
         let mut available: HashMap<String, &TimerTarget> = HashMap::new();
         for target in &self.targets {
             available.entry(target.id()).or_insert(target);
@@ -218,11 +261,11 @@ impl TrackerState {
     }
 }
 
-/// How long the visible day may go unchecked before the tracker asks Harvest
+/// How long the visible day may go unchecked before the tracker asks the server
 /// uninvited, in seconds, or `None` when it should not ask at all.
 ///
 /// Every user action already syncs on the spot; the probe exists to catch changes
-/// made elsewhere, the web timesheet or a phone. Its cadence follows what the
+/// made elsewhere, the web timesheet or another machine. Its cadence follows what the
 /// request costs: someone mid-workday sees outside edits land within a minute, a
 /// machine idle for hours checks occasionally, a battery slows both, and Low Power
 /// Mode is the user saying to spend nothing, so the probe stops and syncing goes
@@ -242,19 +285,19 @@ pub fn probe_interval(activity: &Activity, power: PowerState) -> Option<f64> {
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum ConnectError {
     #[error(transparent)]
-    Harvest(#[from] HarvestError),
-    /// The queue still holds changes made under a different account or user.
+    Server(#[from] ServerError),
+    /// The queue still holds changes made on another server or by another user.
     /// Sending them is not an option, see [`Owner`], so the choice is the user's: go
     /// back to the credentials that made them, or connect again discarding them.
-    #[error("{count} unsent change{} made under a different Harvest account.", if *.count == 1 { " was" } else { "s were" })]
+    #[error("{count} unsent change{} made under a different Kimai account.", if *.count == 1 { " was" } else { "s were" })]
     UnsentChangesBelongElsewhere { count: usize },
     #[error(transparent)]
     Credentials(#[from] CredentialError),
 }
 
-/// What the last budget probe learned, and when.
+/// What the last budget refresh learned, and when.
 ///
-/// Only a refusal is final. An account that budgets nothing today may budget
+/// Only a refusal is final. A server that budgets nothing today may budget
 /// something next week, and a menu bar app opened at login can run for weeks, so
 /// "none" is a slow question rather than a closed one.
 #[derive(Clone, Copy, Debug)]
@@ -265,11 +308,66 @@ enum BudgetAvailability {
     Refused,
 }
 
+/// The server's customers, projects and activities, hidden ones included, so an
+/// entry on a hidden project still shows its name.
+#[derive(Clone, Debug, Default)]
+struct Catalog {
+    customers: HashMap<i64, Customer>,
+    projects: HashMap<i64, Project>,
+    activities: HashMap<i64, String>,
+}
+
+impl Catalog {
+    /// `timesheet` as the tracker holds it. A list names the project and activity
+    /// by id only, so the names come from here; `/active` names them itself.
+    fn run_of(&self, timesheet: &Timesheet) -> Run {
+        let project = self.projects.get(&timesheet.project.id);
+        let project_name = timesheet
+            .project
+            .name
+            .clone()
+            .or_else(|| project.map(|project| project.name.clone()))
+            .unwrap_or_else(|| format!("Project {}", timesheet.project.id));
+        let task_name = timesheet
+            .activity
+            .name
+            .clone()
+            .or_else(|| self.activities.get(&timesheet.activity.id).cloned())
+            .unwrap_or_else(|| format!("Activity {}", timesheet.activity.id));
+        let client = project
+            .and_then(|project| self.customers.get(&project.customer))
+            .map(|customer| Reference::new(customer.id, customer.name.clone()));
+        Run {
+            id: EntryId::Server(timesheet.id),
+            project: Reference::new(timesheet.project.id, project_name),
+            task: Reference::new(timesheet.activity.id, task_name),
+            client,
+            notes: timesheet.description.clone(),
+            begin: timesheet.begin,
+            end: timesheet.end,
+            is_locked: timesheet.exported,
+            is_billable: timesheet.billable,
+            is_logged: timesheet.tags.iter().any(|tag| tag == LOGGED_TAG),
+            is_pending: false,
+            // Kimai keeps no time of last change. When a run ended, or began if it
+            // still runs, is what decides how recent it is.
+            updated_at: timesheet.end.unwrap_or(timesheet.begin),
+        }
+    }
+}
+
 struct State {
     connection: Connection,
-    user: Option<HarvestUser>,
-    company: Option<HarvestCompany>,
+    account: Option<Account>,
+    /// The account's zone, or this machine's until an account is known.
+    zone: TimeZone,
     targets: Vec<TimerTarget>,
+    /// The visible day's runs, and a running one whatever its day.
+    runs: Vec<Run>,
+    /// Runs of the day before, which may overlap the visible day's but make no
+    /// rows.
+    context: Vec<Run>,
+    /// Built from `runs` after every change.
     entries: Vec<TrackedEntry>,
     recent_targets: Vec<TimerTarget>,
     frequent_targets: Vec<TimerTarget>,
@@ -286,22 +384,84 @@ struct State {
     last_sync_started_at: Option<Timestamp>,
     account_data_fetched_at: Option<Timestamp>,
     budget_availability: BudgetAvailability,
-    /// Client currencies by client id, and whether Harvest refused to say. Only an
-    /// administrator or a manager who may edit clients can read them, nearly the
-    /// same permission a monetary budget already needs.
-    currencies: HashMap<i64, String>,
-    currencies_refused: bool,
+    catalog: Catalog,
     /// Set once the user navigates away from today, so the tracker stops following
     /// the calendar. Without this, a menu bar app left running for days keeps
     /// logging to whichever day it happened to launch on.
     is_pinned_to_day: bool,
 }
 
+impl State {
+    fn today(&self, now: Timestamp) -> CalendarDate {
+        CalendarDate::of(now, &self.zone)
+    }
+
+    /// Rebuilds the rows from the runs.
+    fn rebuild(&mut self) {
+        self.entries = rows(&self.runs, &self.context, &self.zone, self.now);
+    }
+
+    /// The row `entry` names now: the copy an app holds can be out of date, and
+    /// its id can be a run's that has since been deleted, invoiced or given a
+    /// server id. `queue` maps local ids to the server ids they earned.
+    fn row(&self, entry: &TrackedEntry, queue: &MutationQueue) -> Option<TrackedEntry> {
+        let mut names = vec![entry.id];
+        names.extend(entry.runs.iter().copied());
+        let earned: Vec<EntryId> = names
+            .iter()
+            .filter_map(|id| queue.server_id(*id).map(EntryId::Server))
+            .collect();
+        names.extend(earned);
+        // Only a row of the same day, target, note and invoiced state. When the
+        // run the copy is named by was invoiced since, the copy means the open runs
+        // left, not the locked row that now holds its id; when a run moved to
+        // another row since, the copy means the runs that stayed, and an action
+        // must not reach the runs of the row it joined.
+        let same_state = |row: &&TrackedEntry| {
+            row.is_locked == entry.is_locked
+                && row.spent_date == entry.spent_date
+                && row.project.id == entry.project.id
+                && row.task.id == entry.task.id
+                && row.notes == entry.notes
+        };
+        // The row's own id first: a run that moved to another row since takes the
+        // row with it only when nothing else names it.
+        self.entries
+            .iter()
+            .filter(same_state)
+            .find(|row| row.is_named_by(entry.id))
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .filter(same_state)
+                    .find(|row| names.iter().any(|id| row.is_named_by(*id)))
+            })
+            .cloned()
+    }
+
+    fn runs_of(&self, row: &TrackedEntry) -> Vec<Run> {
+        let mut runs: Vec<Run> = self
+            .runs
+            .iter()
+            .filter(|run| row.runs.contains(&run.id))
+            .cloned()
+            .collect();
+        runs.sort_by_key(|run| run.begin);
+        runs
+    }
+
+    fn running_run(&self) -> Option<&Run> {
+        self.runs.iter().find(|run| run.is_running())
+    }
+}
+
 const MAX_RECENTS: usize = 12;
+/// More hours than any entry holds. A number past it, typed by mistake, would
+/// move a time past the end of the calendar.
+const MAX_HOURS: f64 = 24.0 * 366.0;
 const ACCOUNT_DATA_LIFETIME: f64 = 600.0;
-/// Budgets come from the Reports API, whose allowance is 100 requests per 15
-/// *minutes*. Five minutes keeps the count in single digits per window however hard
-/// start and stop are hammered.
+/// Budgets cost a request for each project that has one, so they are not
+/// recounted on every start and stop.
 const BUDGET_LIFETIME: f64 = 300.0;
 /// How long an account with nothing to show is left alone. Long, because the answer
 /// rarely changes; finite, because it can.
@@ -314,7 +474,7 @@ type Observer = Arc<dyn Fn(TrackerState) + Send + Sync>;
 type PowerProbe = Arc<dyn Fn() -> PowerState + Send + Sync>;
 
 struct Inner {
-    client: HarvestClient,
+    client: KimaiClient,
     credentials: Arc<dyn CredentialStore>,
     snapshots: SnapshotStore,
     queue: MutationQueue,
@@ -333,9 +493,15 @@ struct Inner {
     power: Mutex<PowerProbe>,
     ticker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     revision: AtomicU64,
-    /// The Harvest user the stored login says the installed credentials belong to,
-    /// or `None` when that is not known yet. The queue's owner and the cached user
-    /// are checked against this, never the other way round.
+    /// Counts the changes that make an answer still on its way the wrong one: a
+    /// connect, a disconnect, and a move to another day. A request that began
+    /// under an earlier count was made for an account or a day the user has
+    /// since left, so what it fetched is dropped, and the sync that the change
+    /// started fetches it again for the new one.
+    scope: AtomicU64,
+    /// The Kimai user the stored login says the installed credentials belong to,
+    /// or `None` when that is not known yet. The queue's owner and the cached
+    /// account are checked against this, never the other way round.
     known_user: Mutex<Option<i64>>,
     /// This machine's presence log, shared through the running entry.
     peers: Mutex<Option<Arc<Peers>>>,
@@ -343,7 +509,7 @@ struct Inner {
 
 /// The application's model.
 ///
-/// Every user action lands in local state first and reaches Harvest afterwards,
+/// Every user action lands in local state first and reaches the server afterwards,
 /// through the [`MutationQueue`]. That is what makes the menu bar feel instant and
 /// what keeps it working on a dropped connection; the cost is that local state is
 /// the truth until a sync succeeds, at which point the server's answer replaces it
@@ -355,14 +521,15 @@ pub struct TimeTracker {
 
 impl TimeTracker {
     pub fn new(
-        client: HarvestClient,
+        client: KimaiClient,
         credentials: Arc<dyn CredentialStore>,
         snapshots: SnapshotStore,
         queue: MutationQueue,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        let today = clock.today();
+        let zone = clock.time_zone();
         let now = clock.now();
+        let today = CalendarDate::of(now, &zone);
         let pending_count = queue.count() as u32;
         Self {
             inner: Arc::new(Inner {
@@ -375,9 +542,11 @@ impl TimeTracker {
                     // on "needs credentials" showed a signed-in user, for the moment
                     // the keyring took to answer, a prompt to connect.
                     connection: Connection::Connecting,
-                    user: None,
-                    company: None,
+                    account: None,
+                    zone,
                     targets: Vec::new(),
+                    runs: Vec::new(),
+                    context: Vec::new(),
                     entries: Vec::new(),
                     recent_targets: Vec::new(),
                     frequent_targets: Vec::new(),
@@ -391,8 +560,7 @@ impl TimeTracker {
                     last_sync_started_at: None,
                     account_data_fetched_at: None,
                     budget_availability: BudgetAvailability::Unknown,
-                    currencies: HashMap::new(),
-                    currencies_refused: false,
+                    catalog: Catalog::default(),
                     is_pinned_to_day: false,
                 }),
                 clock,
@@ -403,6 +571,7 @@ impl TimeTracker {
                 power: Mutex::new(Arc::new(|| PowerState::PluggedIn)),
                 ticker: Mutex::new(None),
                 revision: AtomicU64::new(0),
+                scope: AtomicU64::new(0),
                 known_user: Mutex::new(None),
                 peers: Mutex::new(None),
             }),
@@ -427,8 +596,8 @@ impl TimeTracker {
         *self.inner.power.lock().unwrap() = Arc::new(probe);
     }
 
-    /// Shares this machine's presence through this tracker's Harvest account: on
-    /// the user's running entry, where the other machines read it.
+    /// Shares this machine's presence through this tracker's server: on the
+    /// user's running entry, where the other machines read it.
     pub fn join(&self, peers: Arc<Peers>) {
         peers.share_on(Arc::new(RunningEntry {
             inner: Arc::downgrade(&self.inner),
@@ -453,34 +622,36 @@ impl TimeTracker {
         *self.inner.known_user.lock().unwrap() = login.as_ref().and_then(|login| login.user_id);
         match login {
             None => {
-                self.inner.apply_cached_snapshot(false);
+                self.inner.apply_cached_snapshot(None);
                 self.inner
                     .update(|state| state.connection = Connection::NeedsCredentials);
             }
             Some(login) => {
-                self.inner.client.set_credentials(Some(login.credentials));
-                // A login saved before user ids were recorded vouches for nobody,
-                // so Harvest is asked before any cache is believed. Offline, that
-                // launch starts without the cache; the login is completed on the
-                // first sync that reaches Harvest.
+                self.inner
+                    .client
+                    .set_credentials(Some(login.credentials.clone()));
+                // A login saved without its user vouches for nobody, so the server
+                // is asked before any cache is believed. Offline, that launch
+                // starts without the cache; the login is completed on the first
+                // sync that reaches the server.
                 if login.user_id.is_none()
                     && let Ok(user) = self.inner.client.current_user().await
                 {
                     self.learn_user(user.id);
                 }
-                self.inner.apply_cached_snapshot(true);
+                self.inner.apply_cached_snapshot(Some(&login.credentials));
                 self.sync().await;
                 self.start_ticking();
             }
         }
     }
 
-    /// Verifies credentials against Harvest before storing them, so a typo is caught
-    /// at the point the user can still see what they pasted.
+    /// Verifies credentials against the server before storing them, so a typo is
+    /// caught at the point the user can still see what they pasted.
     ///
     /// Reconnecting is mostly the *same* person after a token expired, and the queue
     /// exists so their offline work survives exactly that, so it is kept whenever
-    /// the account and user match whoever queued it. Otherwise nothing is dropped
+    /// the server and user match whoever queued it. Otherwise nothing is dropped
     /// without `discarding_unsent_changes`: a silent discard is the data loss this
     /// guards against, merely moved earlier.
     ///
@@ -493,7 +664,8 @@ impl TimeTracker {
     ) -> Result<(), ConnectError> {
         // Whitespace pasted around either value is trimmed here, so every shell gets
         // the same rule.
-        let credentials = Credentials::new(&credentials.account_id, &credentials.token);
+        let credentials = Credentials::new(&credentials.server, &credentials.token);
+        credentials.api_base()?;
         let inner = &self.inner;
         let previous_connection = inner.state.lock().unwrap().connection.clone();
         inner.update(|state| state.connection = Connection::Connecting);
@@ -514,13 +686,11 @@ impl TimeTracker {
         drop(inner.sync_gate.lock().await);
         change.previous_credentials = Some(inner.client.installed_credentials());
         inner.client.set_credentials(Some(credentials.clone()));
+        inner.scope.fetch_add(1, Ordering::SeqCst);
 
         let result = async {
             let user = inner.client.current_user().await?;
-            let owner = Owner {
-                account_id: credentials.account_id.clone(),
-                user_id: user.id,
-            };
+            let owner = Owner::new(&credentials.server, user.id);
             let stranded = inner.queue.stranded_count(&owner);
             if stranded > 0 && !discarding_unsent_changes {
                 return Err(ConnectError::UnsentChangesBelongElsewhere { count: stranded });
@@ -546,18 +716,51 @@ impl TimeTracker {
                 drop(change);
                 *inner.known_user.lock().unwrap() = Some(user.id);
                 let pending = inner.queue.count() as u32;
+                let account = Account::of(&user, &credentials.server);
+                let fallback = inner.clock.time_zone();
                 inner.update(|state| {
                     state.pending_count = pending;
                     inner.forget_account_data(state);
-                    state.user = Some(user);
+                    state.zone = account.zone(fallback);
+                    state.day = state.today(inner.clock.now());
+                    state.account = Some(account);
                 });
+                inner.scope.fetch_add(1, Ordering::SeqCst);
                 inner.is_changing_credentials.store(false, Ordering::SeqCst);
-                self.sync().await;
+                // Ticking starts before the first sync, and the settings check
+                // comes last: the caller may drop this future during either, and
+                // a connected session must not be left `Connecting` with no
+                // ticker because it did.
                 self.start_ticking();
+                self.sync().await;
+                self.check_server_settings().await;
                 Ok(())
             }
             // `change` puts the old credentials and connection back as it drops.
             Err(error) => Err(error),
+        }
+    }
+
+    /// Logs a warning when the server's settings differ from what the sync
+    /// depends on. Kimai's settings page overrides `local.yaml`, so a value saved
+    /// there can undo it; see `deploy/kimai/README.md`.
+    async fn check_server_settings(&self) {
+        match self.inner.client.timesheet_config().await {
+            Ok(config) => {
+                if config.active_entries_hard_limit != 1 {
+                    log::warn!(
+                        "the server allows {} running entries at once; Sheaves expects 1",
+                        config.active_entries_hard_limit
+                    );
+                }
+                if !config.is_allow_future_times {
+                    log::warn!("the server refuses entries that end in the future");
+                }
+                if !config.is_allow_overlapping {
+                    log::warn!("the server refuses entries that overlap");
+                }
+            }
+            Err(error) => log::info!("could not read the server's timesheet settings: {error}"),
         }
     }
 
@@ -574,6 +777,7 @@ impl TimeTracker {
         }
         self.inner.queue.remove_all();
         self.inner.client.set_credentials(None);
+        self.inner.scope.fetch_add(1, Ordering::SeqCst);
         self.inner.update(|state| {
             self.inner.forget_account_data(state);
             state.pending_count = 0;
@@ -583,7 +787,7 @@ impl TimeTracker {
 
     // MARK: Syncing
 
-    /// Flushes queued changes, then reloads the visible day from Harvest.
+    /// Flushes queued changes, then reloads the visible day from the server.
     ///
     /// Syncs are serialised rather than cancelled, in the order they were asked for.
     pub async fn sync(&self) {
@@ -604,9 +808,9 @@ impl TimeTracker {
             return;
         }
         let now = inner.clock.now();
-        let today = inner.clock.today();
         inner.update(|state| {
             state.last_sync_started_at = Some(now);
+            let today = state.today(now);
             // Rolls the visible day over at midnight, unless the user is
             // deliberately looking at another day.
             if !state.is_pinned_to_day && state.day != today {
@@ -615,7 +819,8 @@ impl TimeTracker {
                 // only a refresh that succeeds replaces it: offline, clearing it
                 // would leave nothing to stop, and the next start would queue no
                 // measured stop for it.
-                state.entries.retain(|entry| entry.is_running);
+                state.runs.retain(Run::is_running);
+                state.context.clear();
                 state.last_active_today = None;
             }
         });
@@ -627,7 +832,7 @@ impl TimeTracker {
         // changes.
         match self.queue_belongs_elsewhere().await {
             Ok(true) => {
-                log::error!("queued changes belong to another account or user; not sending them");
+                log::error!("queued changes belong to another server or user; not sending them");
                 let pending = inner.queue.count() as u32;
                 // Settings is where this gets resolved: connecting there offers the
                 // choice between going back to their owner and discarding them.
@@ -644,18 +849,15 @@ impl TimeTracker {
             }
         }
 
-        // A queue nobody has claimed yet is claimed before anything is sent, so the
-        // drain knows whose entries to look among when it retries a create whose
-        // fate is unknown. Without an owner it could only post again.
+        // A queue nobody has claimed yet is claimed before anything is sent.
         if inner.queue.owner().is_none()
             && !inner.queue.is_empty()
             && let Some(credentials) = inner.client.installed_credentials()
         {
-            match self.current_user().await {
-                Ok(user) => inner.queue.claim_if_free(Owner {
-                    account_id: credentials.account_id,
-                    user_id: user.id,
-                }),
+            match self.current_account().await {
+                Ok(account) => inner
+                    .queue
+                    .claim_if_free(Owner::new(&credentials.server, account.user_id)),
                 Err(error) => {
                     inner.note_sync_failure(&error);
                     return;
@@ -663,7 +865,15 @@ impl TimeTracker {
             }
         }
 
-        let report = inner.queue.drain(&inner.client).await;
+        let machine = inner
+            .peers
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|peers| peers.machine().to_string())
+            .unwrap_or_default();
+        let zone = inner.state.lock().unwrap().zone.clone();
+        let report = inner.queue.drain(&inner.client, &machine, &zone).await;
         let pending = inner.queue.count() as u32;
         inner.update(|state| {
             adopt(state, &report.resolved);
@@ -678,8 +888,8 @@ impl TimeTracker {
             log::error!("dropped refused {}: {error}", mutation.summary());
         }
         // A refused change is dropped rather than retried forever; say so, but carry
-        // on: the refresh below will show what Harvest actually holds. Said after the
-        // refresh, which would otherwise mark the connection online over it.
+        // on: the refresh below will show what the server actually holds. Said after
+        // the refresh, which would otherwise mark the connection online over it.
         let refused = report.discarded.last().map(|(_, error)| error.to_string());
 
         match self.refresh().await {
@@ -692,24 +902,41 @@ impl TimeTracker {
         }
     }
 
-    async fn refresh(&self) -> Result<(), HarvestError> {
+    async fn refresh(&self) -> Result<(), ServerError> {
         let inner = &self.inner;
-        let user = self.current_user().await?;
-        let day = inner.state.lock().unwrap().day;
-        let (day_entries, running) = tokio::try_join!(
-            inner.client.time_entries(user.id, day, day),
-            inner.client.running_time_entry(user.id),
-        )?;
-        if let Some(credentials) = inner.client.installed_credentials() {
-            // A queue from before owners were recorded, one filled before the first
-            // sync ever succeeded, or an empty one still naming whoever was connected
-            // before, belongs to whoever is connected now.
-            inner.queue.claim_if_free(Owner {
-                account_id: credentials.account_id,
-                user_id: user.id,
-            });
+        let scope = inner.scope.load(Ordering::SeqCst);
+        let account = self.current_account().await?;
+        if inner.scope.load(Ordering::SeqCst) != scope {
+            return Ok(());
         }
-        let today = inner.clock.today();
+        if let Some(credentials) = inner.client.installed_credentials() {
+            // A queue filled before the first sync ever succeeded, or an empty one
+            // still naming whoever was connected before, belongs to whoever is
+            // connected now.
+            inner
+                .queue
+                .claim_if_free(Owner::new(&credentials.server, account.user_id));
+        }
+        // The names of projects and activities first: a list gives only their ids.
+        self.refresh_account_data_if_stale().await?;
+        if inner.scope.load(Ordering::SeqCst) != scope {
+            return Ok(());
+        }
+        let (day, zone) = {
+            let state = inner.state.lock().unwrap();
+            (state.day, state.zone.clone())
+        };
+        let query = day_query(day.adding_days(-1), day);
+        let (listed, active) = tokio::try_join!(
+            inner.client.timesheets(&query),
+            inner.client.active_timesheets(),
+        )?;
+        if active.len() > 1 {
+            log::warn!(
+                "the server has {} running entries; Sheaves expects one at most",
+                active.len()
+            );
+        }
         // The other machines' parts of what is written on the running entry. This
         // machine's own are left out: rounded out to the minute, they would narrow
         // its own absences, and it needs no telling when it saw the user.
@@ -719,20 +946,65 @@ impl TimeTracker {
             .unwrap()
             .as_ref()
             .map(|peers| peers.machine().to_string());
-        let seen_elsewhere = running
-            .as_ref()
-            .and_then(|entry| Board::of(entry.external_reference.as_ref()))
-            .map(|board| board.others(machine.as_deref().unwrap_or("")))
+        let seen_elsewhere = active
+            .first()
+            .map(|running| {
+                Board::of(running.meta(fields::PRESENCE)).others(machine.as_deref().unwrap_or(""))
+            })
             .unwrap_or_default();
-        inner.update(|state| {
-            state.entries = merge(&day_entries, running.as_ref());
+        let now = inner.clock.now();
+        let queue = &inner.queue;
+        let is_current = inner.update(|state| {
+            // The user went to another day, or another account, while the list
+            // was coming in. It is not theirs to see, and the sync their move
+            // started is fetching the right one.
+            if inner.scope.load(Ordering::SeqCst) != scope {
+                return false;
+            }
+            // Runs changed while the list was being fetched, which the next sync
+            // will send: the local copy stands, whether changed, added or deleted,
+            // until the server has them. Read under the lock the actions change
+            // the runs under.
+            let unsent = queue.unsent_subjects();
+            let unsent_here = |run: &Run| unsent.contains(&run.id);
+            let catalog = &state.catalog;
+            let mut runs = Vec::new();
+            let mut context = Vec::new();
+            for timesheet in &listed {
+                let run = catalog.run_of(timesheet);
+                if run.day(&zone) == day {
+                    runs.push(run);
+                } else {
+                    context.push(run);
+                }
+            }
+            for timesheet in &active {
+                if !runs
+                    .iter()
+                    .any(|run| run.id == EntryId::Server(timesheet.id))
+                {
+                    context.retain(|run| run.id != EntryId::Server(timesheet.id));
+                    runs.push(catalog.run_of(timesheet));
+                }
+            }
+            runs.retain(|run| !unsent_here(run));
+            context.retain(|run| !unsent_here(run));
+            runs.extend(state.runs.iter().filter(|run| unsent_here(run)).cloned());
+            context.extend(state.context.iter().filter(|run| unsent_here(run)).cloned());
+            state.runs = runs;
+            state.context = context;
             state.seen_elsewhere = seen_elsewhere;
-            note_last_activity(state, today);
+            note_last_activity(state, state.today(now));
+            true
         });
-        self.refresh_account_data_if_stale(user.id).await?;
+        if !is_current {
+            return Ok(());
+        }
         self.refresh_budgets_if_stale().await;
         let now = inner.clock.now();
         inner.update(|state| {
+            // So the rows count a running run up to now, not to the last tick.
+            state.now = now;
             state.last_synced_at = Some(now);
             state.connection = Connection::Online;
             prune_recents(state);
@@ -740,7 +1012,7 @@ impl TimeTracker {
         inner.save_snapshot();
         let state = self.state();
         log::info!(
-            "sync ok: {} entries, {} targets on {}",
+            "sync ok: {} rows, {} targets on {}",
             state.entries.len(),
             state.targets.len(),
             state.day
@@ -748,25 +1020,59 @@ impl TimeTracker {
         Ok(())
     }
 
-    /// The signed-in user, asked of Harvest only when nothing on hand says.
-    async fn current_user(&self) -> Result<HarvestUser, HarvestError> {
-        let known = *self.inner.known_user.lock().unwrap();
-        let cached = self.inner.state.lock().unwrap().user.clone();
-        if let Some(user) = cached
-            && known.is_none_or(|known| known == user.id)
+    /// The signed-in account, asked of the server when nothing on hand says, and
+    /// again with the projects and activities: the user can change their time
+    /// zone, first weekday and weekly hours in Kimai, and the zone decides which
+    /// day every entry falls on.
+    async fn current_account(&self) -> Result<Account, ServerError> {
+        let inner = &self.inner;
+        let known = *inner.known_user.lock().unwrap();
+        let now = inner.clock.now();
+        let cached = {
+            let state = inner.state.lock().unwrap();
+            state
+                .account_data_fetched_at
+                .is_some_and(|fetched| seconds_between(fetched, now) <= ACCOUNT_DATA_LIFETIME)
+                .then(|| state.account.clone())
+                .flatten()
+        };
+        let server = inner
+            .client
+            .installed_credentials()
+            .map(|credentials| credentials.server)
+            .unwrap_or_default();
+        if let Some(account) = cached
+            && known.is_none_or(|known| known == account.user_id)
+            && server_key(&account.server) == server_key(&server)
         {
-            return Ok(user);
+            return Ok(account);
         }
-        let fetched = self.inner.client.current_user().await?;
-        self.learn_user(fetched.id);
-        self.inner
-            .update(|state| state.user = Some(fetched.clone()));
-        Ok(fetched)
+        let scope = inner.scope.load(Ordering::SeqCst);
+        let user = inner.client.current_user().await?;
+        let account = Account::of(&user, &server);
+        let fallback = inner.clock.time_zone();
+        let now = inner.clock.now();
+        let is_current = inner.update(|state| {
+            if inner.scope.load(Ordering::SeqCst) != scope {
+                return false;
+            }
+            state.zone = account.zone(fallback);
+            if !state.is_pinned_to_day {
+                state.day = state.today(now);
+            }
+            state.account = Some(account.clone());
+            true
+        });
+        // Whose login this is was learned from the credentials that asked; after
+        // a change they are not the installed ones.
+        if is_current {
+            self.learn_user(user.id);
+        }
+        Ok(account)
     }
 
     /// Records who the installed credentials were found to belong to, and saves it
-    /// with a stored login that lacks it, as one saved before user ids were recorded
-    /// does.
+    /// with a stored login that lacks it.
     fn learn_user(&self, user_id: i64) {
         let inner = &self.inner;
         *inner.known_user.lock().unwrap() = Some(user_id);
@@ -786,10 +1092,10 @@ impl TimeTracker {
         }
     }
 
-    /// Whether the queue was filled under an account or user other than the one the
-    /// installed credentials speak for. The account settles most cases without a
-    /// request; only a matching account needs the user.
-    async fn queue_belongs_elsewhere(&self) -> Result<bool, HarvestError> {
+    /// Whether the queue was filled on a server or by a user other than the one the
+    /// installed credentials speak for. The server settles most cases without a
+    /// request; only a matching server needs the user.
+    async fn queue_belongs_elsewhere(&self) -> Result<bool, ServerError> {
         let inner = &self.inner;
         let (Some(owner), Some(credentials)) =
             (inner.queue.owner(), inner.client.installed_credentials())
@@ -799,12 +1105,12 @@ impl TimeTracker {
         if inner.queue.is_empty() {
             return Ok(false);
         }
-        if owner.account_id != credentials.account_id {
+        if owner.server != server_key(&credentials.server) {
             return Ok(true);
         }
-        // The stored login says whose the credentials are. Only a login saved before
-        // that was recorded needs Harvest asked, once; never the cached user, which
-        // can come from a snapshot written under other credentials.
+        // The stored login says whose the credentials are. Only a login saved
+        // without its user needs the server asked, once; never the cached account,
+        // which can come from a snapshot written under other credentials.
         let known = *inner.known_user.lock().unwrap();
         let user_id = match known {
             Some(user_id) => user_id,
@@ -817,39 +1123,61 @@ impl TimeTracker {
         Ok(owner.user_id != user_id)
     }
 
-    /// Project assignments and company settings change rarely and cost two
-    /// requests, so they are not refetched on every start and stop.
-    async fn refresh_account_data_if_stale(&self, user_id: i64) -> Result<(), HarvestError> {
+    /// Projects, activities and what the user works on change rarely and cost
+    /// several requests, so they are not refetched on every start and stop.
+    async fn refresh_account_data_if_stale(&self) -> Result<(), ServerError> {
         let inner = &self.inner;
         let now = inner.clock.now();
-        let is_stale = {
+        let (is_stale, zone) = {
             let state = inner.state.lock().unwrap();
             let expired = state
                 .account_data_fetched_at
                 .is_none_or(|fetched| seconds_between(fetched, now) > ACCOUNT_DATA_LIFETIME);
-            expired || state.targets.is_empty()
+            (expired || state.targets.is_empty(), state.zone.clone())
         };
         if !is_stale {
             return Ok(());
         }
-        let today = inner.clock.today();
-        let (company, assignments, history) = tokio::try_join!(
-            inner.client.company(),
-            inner.client.project_assignments(),
-            inner
-                .client
-                .time_entries(user_id, today.adding_days(-HISTORY_WINDOW_DAYS), today),
+        let scope = inner.scope.load(Ordering::SeqCst);
+        let today = CalendarDate::of(now, &zone);
+        let history_query = day_query(today.adding_days(-HISTORY_WINDOW_DAYS), today);
+        let (customers, projects, activities, history) = tokio::try_join!(
+            inner.client.customers(),
+            inner.client.projects(),
+            inner.client.activities(),
+            inner.client.timesheets(&history_query),
         )?;
-        let targets = timer_targets(&assignments);
-        let frequent = rank_by_usage(&history, today);
+        let targets = kimai::timer_targets(&customers, &projects, &activities);
+        let catalog = Catalog {
+            customers: customers
+                .into_iter()
+                .map(|customer| (customer.id, customer))
+                .collect(),
+            projects: projects
+                .into_iter()
+                .map(|project| (project.id, project))
+                .collect(),
+            activities: activities
+                .into_iter()
+                .map(|activity| (activity.id, activity.name))
+                .collect(),
+        };
+        let history: Vec<Run> = history
+            .iter()
+            .map(|timesheet| catalog.run_of(timesheet))
+            .collect();
+        let frequent = rank_by_usage(&history, today, &zone);
         log::info!(
-            "account data: {} assignments -> {} active targets, {} used in the last {HISTORY_WINDOW_DAYS} days",
-            assignments.len(),
+            "account data: {} targets, {} used in the last {HISTORY_WINDOW_DAYS} days",
             targets.len(),
             frequent.len()
         );
         inner.update(|state| {
-            state.company = Some(company);
+            // For an account or a day the user has left since asking: dropped.
+            if inner.scope.load(Ordering::SeqCst) != scope {
+                return;
+            }
+            state.catalog = catalog;
             state.targets = targets;
             state.frequent_targets = frequent;
             state.account_data_fetched_at = Some(now);
@@ -859,18 +1187,34 @@ impl TimeTracker {
 
     /// Budgets, on a clock of their own.
     ///
-    /// Two things set this apart from the rest of the sync. The Reports API allows
-    /// 100 requests per 15 minutes rather than per 15 seconds, so budgets refresh on
-    /// their own slow timer instead of riding every start and stop. And a budget is
-    /// a decoration: an account whose projects are all `budget_by: none`, or a token
-    /// without the permission a monetary budget needs, has nothing to show, so an
-    /// answer with nothing in it switches the feature off rather than leaving an
-    /// empty frame in the panel. Nothing here can fail a sync, which is why it
-    /// neither returns an error nor touches the connection.
+    /// Kimai's API reports a project's budget but not how much of it is spent, so
+    /// the tracker adds up the project's entries: for the month, when the budget
+    /// is monthly, or for all time. That is a request for each project with a
+    /// budget, so budgets refresh on a slow timer instead of riding every start
+    /// and stop. A budget is a decoration, so nothing here can fail a sync, which
+    /// is why it neither returns an error nor touches the connection.
     async fn refresh_budgets_if_stale(&self) {
         let inner = &self.inner;
+        let scope = inner.scope.load(Ordering::SeqCst);
         let now = inner.clock.now();
-        let availability = inner.state.lock().unwrap().budget_availability;
+        let (availability, budgeted, zone, customers) = {
+            let state = inner.state.lock().unwrap();
+            let budgeted: Vec<Project> = state
+                .catalog
+                .projects
+                .values()
+                .filter(|project| {
+                    project.visible && (project.time_budget > 0 || project.budget > 0.0)
+                })
+                .cloned()
+                .collect();
+            (
+                state.budget_availability,
+                budgeted,
+                state.zone.clone(),
+                state.catalog.customers.clone(),
+            )
+        };
         match availability {
             BudgetAvailability::Refused => return,
             BudgetAvailability::Some { as_of } if seconds_between(as_of, now) < BUDGET_LIFETIME => {
@@ -884,102 +1228,77 @@ impl TimeTracker {
             _ => {}
         }
 
-        match inner.client.project_budgets().await {
-            Ok(report) => {
-                let mut readable: Vec<ProjectBudget> = report
-                    .iter()
-                    .filter(|budget| budget.is_active && budget.has_readable_budget())
-                    .cloned()
-                    .collect();
-                // Only when there is money to label. An account budgeting purely in
-                // hours never needs the currency, so it never spends the request.
-                if readable.iter().any(|budget| budget.budget_by.is_monetary()) {
-                    self.refresh_currencies().await;
-                    let currencies = inner.state.lock().unwrap().currencies.clone();
-                    for budget in &mut readable {
-                        budget.currency_code =
-                            budget.client_id.and_then(|id| currencies.get(&id).cloned());
-                    }
+        let today = CalendarDate::of(now, &zone);
+        let first_of_month = jiff::civil::Date::new(today.civil().year(), today.civil().month(), 1)
+            .expect("the first of a real month");
+        let mut budgets = Vec::new();
+        for project in &budgeted {
+            let is_monthly = project.budget_type.as_deref() == Some("month");
+            let query = TimesheetQuery {
+                project: Some(project.id),
+                begin: is_monthly.then(|| first_of_month.to_datetime(Time::midnight())),
+                ..TimesheetQuery::default()
+            };
+            match inner.client.timesheets(&query).await {
+                Ok(timesheets) => budgets.push(project_budget(
+                    project,
+                    customers.get(&project.customer),
+                    &timesheets,
+                    now,
+                )),
+                Err(ServerError::Unauthorized | ServerError::Forbidden) => {
+                    log::info!(
+                        "budgets: this token may not read them; the budget display stays off"
+                    );
+                    inner.update(|state| {
+                        if inner.scope.load(Ordering::SeqCst) != scope {
+                            return;
+                        }
+                        state.budgets.clear();
+                        state.budget_availability = BudgetAvailability::Refused;
+                    });
+                    return;
                 }
-                log::info!(
-                    "budgets: {} of {} projects have one to show",
-                    readable.len(),
-                    report.len()
-                );
-                let as_of = inner.clock.now();
-                inner.update(|state| {
-                    state.budget_availability = if readable.is_empty() {
-                        BudgetAvailability::None { as_of }
-                    } else {
-                        BudgetAvailability::Some { as_of }
-                    };
-                    state.budgets = HashMap::new();
-                    for budget in readable {
-                        state.budgets.entry(budget.project_id).or_insert(budget);
-                    }
-                });
-            }
-            Err(HarvestError::Unauthorized | HarvestError::Forbidden) => {
-                // The report is readable only by an administrator, or a manager
-                // holding the billable-rates permission. A refusal is a settled
-                // answer rather than a failure worth retrying: the sync has already
-                // proved the token good for everything else.
-                log::info!("budgets: this token may not read them; the budget display stays off");
-                inner.update(|state| {
-                    state.budgets.clear();
-                    state.budget_availability = BudgetAvailability::Refused;
-                });
-            }
-            Err(error) => {
-                // Anything else is transient. Leave the last known budgets on screen
-                // and ask again on the next sync.
-                log::error!("budgets: {error}");
-            }
-        }
-    }
-
-    /// The currency each client bills in.
-    ///
-    /// Harvest reports a currency only on the client record, so labelling a
-    /// monetary budget costs a request the budget report itself cannot avoid.
-    /// Clients change about never, so this rides the budget refresh rather than
-    /// having a clock of its own, and a refusal is permanent: without it a monetary
-    /// budget shows a bare number, which is incomplete where a guessed symbol would
-    /// be wrong.
-    async fn refresh_currencies(&self) {
-        let inner = &self.inner;
-        if inner.state.lock().unwrap().currencies_refused {
-            return;
-        }
-        match inner.client.clients().await {
-            Ok(records) => {
-                let mut currencies = HashMap::new();
-                for record in records {
-                    if let Some(currency) = record.currency {
-                        currencies.entry(record.id).or_insert(currency);
-                    }
+                Err(error) => {
+                    // Transient. Leave the last known budgets on screen and ask
+                    // again on the next sync.
+                    log::error!("budgets: {error}");
+                    return;
                 }
-                log::info!("currencies: {} clients name one", currencies.len());
-                inner.update(|state| state.currencies = currencies);
             }
-            Err(HarvestError::Unauthorized | HarvestError::Forbidden) => {
-                log::info!("currencies: this token may not read clients; money shows no symbol");
-                inner.update(|state| state.currencies_refused = true);
-            }
-            Err(error) => log::error!("currencies: {error}"),
         }
+        log::info!("budgets: {} projects have one to show", budgets.len());
+        let as_of = inner.clock.now();
+        inner.update(|state| {
+            if inner.scope.load(Ordering::SeqCst) != scope {
+                return;
+            }
+            state.budget_availability = if budgets.is_empty() {
+                BudgetAvailability::None { as_of }
+            } else {
+                BudgetAvailability::Some { as_of }
+            };
+            state.budgets = budgets
+                .into_iter()
+                .map(|budget| (budget.project_id, budget))
+                .collect();
+        });
     }
 
     pub async fn select_day(&self, new_day: CalendarDate) {
-        let today = self.inner.clock.today();
+        let now = self.inner.clock.now();
         let changed = self.inner.update(|state| {
-            state.is_pinned_to_day = new_day != today;
+            state.is_pinned_to_day = new_day != state.today(now);
             if new_day == state.day {
                 return false;
             }
             state.day = new_day;
+            // Under the state lock, so a refresh that began on the old day finds
+            // this before it applies what it fetched.
+            self.inner.scope.fetch_add(1, Ordering::SeqCst);
             // As at midnight: a running timer stays until a refresh replaces it.
-            state.entries.retain(|entry| entry.is_running);
+            state.runs.retain(Run::is_running);
+            state.context.clear();
             true
         });
         if changed {
@@ -988,7 +1307,8 @@ impl TimeTracker {
     }
 
     pub async fn go_to_today(&self) {
-        self.select_day(self.inner.clock.today()).await;
+        let today = self.today();
+        self.select_day(today).await;
     }
 
     pub async fn shift_day(&self, days: i32) {
@@ -996,198 +1316,141 @@ impl TimeTracker {
         self.select_day(day.adding_days(days)).await;
     }
 
-    // MARK: Timer actions
-
-    /// Starts, or resumes, a timer for `target` on the visible day.
-    ///
-    /// The dedupe below can only see the visible day's list, which is why "start on
-    /// today instead" goes to today *first*: started blind from a past day's view,
-    /// it duplicated an entry the user already had today.
-    pub async fn start(&self, target: &TimerTarget, notes: Option<&str>) {
-        let inner = &self.inner;
-        let today = inner.clock.today();
-        let existing = {
-            let mut state = inner.state.lock().unwrap();
-            let day = state.day;
-            if let Some(existing) = state
-                .entries
-                .iter()
-                .find(|entry| entry.target().id() == target.id() && entry.spent_date == day)
-            {
-                Some(existing.clone())
-            } else if let Some(recent) = state.last_active_today.clone().filter(|recent| {
-                // A failed load leaves the visible list empty, and an empty list
-                // cannot dedupe, so on today, fall back on the one entry the tracker
-                // always remembers. Without this, "start on today" while offline
-                // duplicated an entry that already existed on Harvest.
-                day == today
-                    && !recent.is_running
-                    && recent.spent_date == day
-                    && recent.target().id() == target.id()
-            }) {
-                if !state.entries.iter().any(|entry| entry.id == recent.id) {
-                    state.entries.insert(0, recent.clone());
-                }
-                Some(recent)
-            } else {
-                None
-            }
-        };
-        if let Some(existing) = existing {
-            self.resume(&existing).await;
-            return;
-        }
-
-        self.stop_running_for_switch();
-        let local = Uuid::new_v4();
-        let now = inner.clock.now();
-        let day = inner.update(|state| {
-            let day = state.day;
-            state.entries.insert(
-                0,
-                TrackedEntry {
-                    id: EntryId::Local(local),
-                    project: target.project.clone(),
-                    task: target.task.clone(),
-                    client: target.client.clone(),
-                    notes: notes.map(str::to_string),
-                    spent_date: day,
-                    banked_hours: 0.0,
-                    is_running: true,
-                    timer_started_at: Some(now),
-                    is_locked: false,
-                    is_billable: true,
-                    is_pending: true,
-                    updated_at: now,
-                },
-            );
-            note_recent(state, target);
-            note_last_activity(state, today);
-            day
-        });
-        self.restart_clock();
-        self.enqueue(vec![Mutation::Create {
-            local,
-            target: target.clone(),
-            spent_date: day,
-            notes: notes.map(str::to_string),
-            started_at: now,
-            ended_at: None,
-        }])
-        .await;
+    /// Today in the account's zone.
+    fn today(&self) -> CalendarDate {
+        self.inner.today()
     }
 
+    // MARK: Timer actions
+
+    /// Starts a timer for `target` today, whatever day is shown: Kimai files an
+    /// entry under the day it starts. With `notes`, a row today with the same
+    /// target and note carries on; without, the latest row today on the target
+    /// does, whatever its note.
+    ///
+    /// Carrying on a row and starting a new one both create an entry from now;
+    /// they differ only in the note it gets.
+    pub async fn start(&self, target: &TimerTarget, notes: Option<&str>) {
+        let inner = &self.inner;
+        let today = self.today();
+        let notes = notes.map(str::trim);
+        let matches = |row: &TrackedEntry| {
+            row.spent_date == today
+                && !row.is_locked
+                && row.target().id() == target.id()
+                && notes.is_none_or(|notes| row.notes.as_deref().unwrap_or("") == notes)
+        };
+        let existing = {
+            let state = inner.state.lock().unwrap();
+            state
+                .entries
+                .iter()
+                .filter(|row| matches(row))
+                .max_by_key(|row| row.updated_at)
+                .cloned()
+                // The visible day may not be today, and a failed load leaves the
+                // list empty, so fall back on the one row the tracker always
+                // remembers.
+                .or_else(|| state.last_active_today.clone().filter(|row| matches(row)))
+        };
+        match existing {
+            Some(row) if row.is_running => {}
+            Some(row) => {
+                self.begin_run(&row.target(), row.notes.as_deref().unwrap_or(""))
+                    .await
+            }
+            None => self.begin_run(target, notes.unwrap_or("")).await,
+        }
+    }
+
+    /// Carries on `entry`'s row: a new entry from now, with its project, task and
+    /// note. Kimai's restart endpoint isn't used, since calling it twice makes two
+    /// entries.
     pub async fn resume(&self, entry: &TrackedEntry) {
         if entry.is_running || entry.is_locked {
             return;
         }
-        self.stop_running_for_switch();
-        let inner = &self.inner;
-        let now = inner.clock.now();
-        let today = inner.clock.today();
-        inner.update(|state| {
-            mutate_locally(state, entry.id, now, |entry| {
-                entry.is_running = true;
-                entry.timer_started_at = Some(now);
-                entry.is_pending = true;
-            });
-            note_recent(state, &entry.target());
-            note_last_activity(state, today);
-        });
-        self.restart_clock();
-
-        // A timer that has not reached Harvest yet is resumed by amending its queued
-        // create, not by queueing a restart of an entry that does not exist.
-        if let EntryId::Local(local) = entry.id
-            && inner.queue.amend_create(local, None)
-        {
-            self.queue_changed().await;
+        let row = {
+            let state = self.inner.state.lock().unwrap();
+            state.row(entry, &self.inner.queue)
+        };
+        let row = row.unwrap_or_else(|| entry.clone());
+        if row.is_running || row.is_locked {
             return;
         }
-        self.enqueue(vec![Mutation::Restart {
-            id: entry.id,
-            resumed_at: now,
-            banked_hours: entry.banked_hours,
-        }])
-        .await;
+        self.begin_run(&row.target(), row.notes.as_deref().unwrap_or(""))
+            .await;
+    }
+
+    /// Stops whatever runs, then starts a run on `target` from now.
+    async fn begin_run(&self, target: &TimerTarget, notes: &str) {
+        let inner = &self.inner;
+        let local = Uuid::new_v4();
+        let now = inner.clock.now();
+        // The stop, the new run and both mutations go in under one hold of the
+        // state, so a refresh never sees the run without its create.
+        inner.update_queued(|state, queued| {
+            if let Some(running) = state.running_run().map(|run| run.id) {
+                queued.extend(inner.stop_run(state, running, now));
+            }
+            state.runs.push(Run {
+                id: EntryId::Local(local),
+                project: target.project.clone(),
+                task: target.task.clone(),
+                client: target.client.clone(),
+                notes: notes.to_string(),
+                begin: now,
+                end: None,
+                is_locked: false,
+                is_billable: true,
+                is_logged: false,
+                is_pending: true,
+                updated_at: now,
+            });
+            note_recent(state, target);
+            note_last_activity(state, state.today(now));
+            queued.push(Mutation::Create {
+                local,
+                target: target.clone(),
+                notes: notes.to_string(),
+                begin: now,
+                end: None,
+                logged: false,
+            });
+        });
+        self.restart_clock();
+        self.queue_changed().await;
     }
 
     pub async fn stop(&self, entry: &TrackedEntry) {
         if !entry.is_running {
             return;
         }
-        let mutation = self.record_stop(entry);
-        let today = self.inner.clock.today();
-        self.inner.update(|state| note_last_activity(state, today));
-        self.restart_clock();
-        match mutation {
-            Some(mutation) => self.enqueue(vec![mutation]).await,
-            // The stop was folded into a still-queued create.
-            None => self.queue_changed().await,
-        }
-    }
-
-    /// Stops `entry` locally and returns the mutation that records it, or `None`
-    /// when a still-queued create absorbed the stop instead.
-    ///
-    /// The total measured here is authoritative; Harvest's own stop timing is not,
-    /// because the request may not reach it for hours. That is also why switching
-    /// timers must queue this rather than lean on Harvest stopping the old one
-    /// implicitly: the implicit stop banks time up to whenever the *next* request
-    /// lands, inflating the old entry by however long the network was away.
-    fn record_stop(&self, entry: &TrackedEntry) -> Option<Mutation> {
-        let stopped_at = self.inner.clock.now();
-        let hours = entry.hours(stopped_at);
-        self.inner.update(|state| {
-            mutate_locally(state, entry.id, stopped_at, |entry| {
-                entry.banked_hours = hours;
-                entry.is_running = false;
-                entry.timer_started_at = None;
-                entry.is_pending = true;
-            })
+        let running = {
+            let state = self.inner.state.lock().unwrap();
+            state
+                .row(entry, &self.inner.queue)
+                .and_then(|row| state.runs_of(&row).into_iter().find(Run::is_running))
+                // Its note or target changed elsewhere since the app drew it: the
+                // timer it showed running is still the one to stop.
+                .or_else(|| {
+                    state
+                        .running_run()
+                        .filter(|run| run.id == entry.id || entry.runs.contains(&run.id))
+                        .cloned()
+                })
+        };
+        let Some(running) = running else {
+            return;
+        };
+        let now = self.inner.clock.now();
+        self.inner.update_queued(|state, queued| {
+            // `None`: the stop was folded into a still-queued create.
+            queued.extend(self.inner.stop_run(state, running.id, now));
+            note_last_activity(state, state.today(now));
         });
-        if let EntryId::Local(local) = entry.id
-            && self.inner.queue.amend_create(local, Some(stopped_at))
-        {
-            return None;
-        }
-        Some(Mutation::Stop {
-            id: entry.id,
-            hours,
-            run: self.stopped_run(entry, stopped_at),
-        })
-    }
-
-    /// What the local copy believes about `entry`'s run, for the queue to check
-    /// against Harvest before sending a stop made at `stopped_at`.
-    ///
-    /// `None` while a change to the entry is still queued here. Harvest's copy is
-    /// then waiting on this machine's own changes, and a restart or a new total
-    /// landing after the stop was made would look like another client's doing.
-    fn stopped_run(&self, entry: &TrackedEntry, stopped_at: Timestamp) -> Option<StoppedRun> {
-        let started_at = entry.timer_started_at?;
-        let waiting = self
-            .inner
-            .queue
-            .pending()
-            .iter()
-            .any(|mutation| mutation.subject() == entry.id);
-        (!waiting).then_some(StoppedRun {
-            started_at,
-            banked_hours: entry.banked_hours,
-            stopped_at,
-        })
-    }
-
-    /// The switch half of start and resume: whatever is running stops, measured now,
-    /// and the recording mutation is queued ahead of whatever follows it.
-    fn stop_running_for_switch(&self) {
-        let running = self.state().running_entry().cloned();
-        if let Some(running) = running
-            && let Some(mutation) = self.record_stop(&running)
-        {
-            self.inner.queue.enqueue(mutation);
-        }
+        self.restart_clock();
+        self.queue_changed().await;
     }
 
     pub async fn toggle(&self, entry: &TrackedEntry) {
@@ -1206,57 +1469,86 @@ impl TimeTracker {
         }
     }
 
+    /// Sets the note of every run in `entry`'s row. A note edited to match another
+    /// row's merges the two.
     pub async fn update_notes(&self, entry: &TrackedEntry, notes: &str) {
+        let notes = notes.trim().to_string();
+        self.change_each_run(entry, |run| {
+            run.notes = notes.clone();
+            Mutation::Update {
+                id: run.id,
+                notes: Some(notes.clone()),
+                target: None,
+                begin: None,
+                end: None,
+            }
+        })
+        .await;
+    }
+
+    /// Moves `entry`'s row to another project and task, keeping its times and
+    /// notes.
+    pub async fn retarget(&self, entry: &TrackedEntry, target: &TimerTarget) {
+        if entry.target().id() == target.id() {
+            return;
+        }
+        self.inner.update(|state| note_recent(state, target));
+        self.change_each_run(entry, |run| {
+            run.project = target.project.clone();
+            run.task = target.task.clone();
+            run.client = target.client.clone();
+            Mutation::Update {
+                id: run.id,
+                notes: None,
+                target: Some(target.clone()),
+                begin: None,
+                end: None,
+            }
+        })
+        .await;
+    }
+
+    /// Applies `change` to each run of `entry`'s row and queues the mutation it
+    /// returns. If the server refuses one of them, the others still land, and the
+    /// next sync shows the row split, which is what the server holds.
+    async fn change_each_run(
+        &self,
+        entry: &TrackedEntry,
+        mut change: impl FnMut(&mut Run) -> Mutation,
+    ) {
         if entry.is_locked {
             return;
         }
         let now = self.inner.clock.now();
-        self.inner.update(|state| {
-            mutate_locally(state, entry.id, now, |entry| {
-                entry.notes = Some(notes.to_string());
-                entry.is_pending = true;
-            })
+        let queued_any = self.inner.update_queued(|state, queued| {
+            let Some(row) = state.row(entry, &self.inner.queue) else {
+                return false;
+            };
+            if row.is_locked {
+                return false;
+            }
+            for id in &row.runs {
+                change_run(state, *id, now, |run| {
+                    run.is_pending = true;
+                    queued.push(change(run));
+                });
+            }
+            !queued.is_empty()
         });
-        self.enqueue(vec![Mutation::Update {
-            id: entry.id,
-            notes: Some(notes.to_string()),
-            hours: None,
-            target: None,
-        }])
-        .await;
-    }
-
-    /// Moves `entry` to another project and task, keeping its time and notes.
-    pub async fn retarget(&self, entry: &TrackedEntry, target: &TimerTarget) {
-        if entry.is_locked || entry.target().id() == target.id() {
-            return;
+        if queued_any {
+            self.queue_changed().await;
         }
-        let now = self.inner.clock.now();
-        self.inner.update(|state| {
-            mutate_locally(state, entry.id, now, |entry| {
-                entry.project = target.project.clone();
-                entry.task = target.task.clone();
-                entry.client = target.client.clone();
-                entry.is_pending = true;
-            });
-            note_recent(state, target);
-        });
-        self.enqueue(vec![Mutation::Update {
-            id: entry.id,
-            notes: None,
-            hours: None,
-            target: Some(target.clone()),
-        }])
-        .await;
     }
 
     /// Records `hours` of work on `target` on `day`, with no timer: time done
     /// away from the machine, or on a day already over.
     ///
-    /// It is an ordinary create of a stopped entry, so it has the offline rules
-    /// every create has. A create carries its length as a start and an end, and
-    /// here those are the moment of logging and that many hours before; only their
-    /// difference is sent.
+    /// For today the entry ends now and starts that many hours earlier, but not
+    /// before midnight, where it starts instead. For another day it starts where
+    /// that day's last entry ends, or at nine when the day is empty, and never
+    /// after the day's last second, since Kimai files an entry under the day it
+    /// starts. The entry carries the tag `logged`, so the timer that ran meanwhile
+    /// isn't marked as overlapping it.
     pub async fn log_time(
         &self,
         target: &TimerTarget,
@@ -1264,128 +1556,270 @@ impl TimeTracker {
         hours: f64,
         notes: Option<&str>,
     ) {
-        let hours = if hours.is_finite() {
-            MutationQueue::storable_hours(hours)
-        } else {
-            0.0
-        };
-        if hours <= 0.0 {
+        if !hours.is_finite() || hours > MAX_HOURS {
             return;
         }
+        let seconds = (hours * 3600.0).round();
+        if seconds <= 0.0 {
+            return;
+        }
+        let inner = &self.inner;
+        let now = whole_second(inner.clock.now());
+        let (zone, visible_day) = {
+            let state = inner.state.lock().unwrap();
+            (state.zone.clone(), state.day)
+        };
+        let today = CalendarDate::of(now, &zone);
+        let midnight = day.start_of_day(&zone);
+        let begin = if day == today {
+            let from_now = offset_by(now, -seconds);
+            from_now.max(midnight)
+        } else {
+            let last_end = if day == visible_day {
+                let state = inner.state.lock().unwrap();
+                state
+                    .runs
+                    .iter()
+                    .filter(|run| run.day(&zone) == day)
+                    .map(|run| run.end.unwrap_or(now))
+                    .max()
+            } else {
+                // A day the tracker hasn't loaded is read first. Offline, the entry
+                // starts at nine and may overlap; it was logged, so it isn't marked.
+                let asked_as = inner.client.installed_credentials();
+                let read = inner.client.timesheets(&day_query(day, day)).await;
+                // The user connected to another account, or left this one, while
+                // the day was being read. What they asked to log was meant for
+                // the account they left; logging it into the new one would put
+                // time on the wrong server, so it is not logged. Read again, it
+                // would only place the entry among a stranger's.
+                if inner.client.installed_credentials() != asked_as {
+                    return;
+                }
+                match read {
+                    Ok(timesheets) => timesheets
+                        .iter()
+                        .filter(|timesheet| CalendarDate::of(timesheet.begin, &zone) == day)
+                        .map(|timesheet| timesheet.end.unwrap_or(now))
+                        .max(),
+                    Err(error) => {
+                        log::info!("could not read {day} to place logged time: {error}");
+                        None
+                    }
+                }
+            };
+            let last_second = offset_by(day.adding_days(1).start_of_day(&zone), -1.0);
+            last_end
+                .unwrap_or_else(|| offset_by(midnight, 9.0 * 3600.0))
+                .min(last_second)
+        };
+        let end = offset_by(begin, seconds);
+        let notes = notes.map(str::trim).unwrap_or("").to_string();
         let local = Uuid::new_v4();
-        let now = self.inner.clock.now();
-        let notes = notes.map(str::trim).filter(|notes| !notes.is_empty());
-        self.inner.update(|state| {
-            if state.day == day {
-                state.entries.insert(
-                    0,
-                    TrackedEntry {
-                        id: EntryId::Local(local),
-                        project: target.project.clone(),
-                        task: target.task.clone(),
-                        client: target.client.clone(),
-                        notes: notes.map(str::to_string),
-                        spent_date: day,
-                        banked_hours: hours,
-                        is_running: false,
-                        timer_started_at: None,
-                        is_locked: false,
-                        is_billable: true,
-                        is_pending: true,
-                        updated_at: now,
-                    },
-                );
+        inner.update_queued(|state, queued| {
+            if day == state.day {
+                state.runs.push(Run {
+                    id: EntryId::Local(local),
+                    project: target.project.clone(),
+                    task: target.task.clone(),
+                    client: target.client.clone(),
+                    notes: notes.clone(),
+                    begin,
+                    end: Some(end),
+                    is_locked: false,
+                    is_billable: true,
+                    is_logged: true,
+                    is_pending: true,
+                    updated_at: now,
+                });
             }
             note_recent(state, target);
+            queued.push(Mutation::Create {
+                local,
+                target: target.clone(),
+                notes,
+                begin,
+                end: Some(end),
+                logged: true,
+            });
         });
-        self.enqueue(vec![Mutation::Create {
-            local,
-            target: target.clone(),
-            spent_date: day,
-            notes: notes.map(str::to_string),
-            started_at: crate::models::offset_by(now, -hours * 3600.0),
-            ended_at: Some(now),
-        }])
-        .await;
+        self.queue_changed().await;
     }
 
+    /// Sets `entry`'s row to `hours` by changing only its latest run: a stopped
+    /// one's end moves, a running one's start moves, so the row adds up to `hours`
+    /// now. The row can't be made shorter than its older runs: the latest stops at
+    /// zero length. A start that would move before the row's midnight stops there,
+    /// and the rest is logged as a finished entry from midnight, so the row stays
+    /// on its day.
     pub async fn update_hours(&self, entry: &TrackedEntry, hours: f64) {
+        if entry.is_locked || !hours.is_finite() || !(0.0..=MAX_HOURS).contains(&hours) {
+            return;
+        }
+        let inner = &self.inner;
+        let now = whole_second(inner.clock.now());
+        let (row, runs, zone) = {
+            let state = inner.state.lock().unwrap();
+            let Some(row) = state.row(entry, &inner.queue) else {
+                return;
+            };
+            let runs = state.runs_of(&row);
+            (row, runs, state.zone.clone())
+        };
+        if row.is_locked {
+            return;
+        }
+        // The latest run is the one that began last, and of two that began
+        // together, the one still running or else the one listed last.
+        let Some(latest) = runs
+            .iter()
+            .max_by(|lhs, rhs| {
+                lhs.begin
+                    .cmp(&rhs.begin)
+                    .then(rhs.end.is_some().cmp(&lhs.end.is_some()))
+            })
+            .cloned()
+        else {
+            return;
+        };
+        let older: f64 = runs
+            .iter()
+            .filter(|run| run.id != latest.id)
+            .map(|run| run.seconds(now))
+            .sum();
+        let mut older = older;
+        let mut wanted = (hours * 3600.0 - older).max(0.0).round();
+        // The row the run will be in. A running run that began on an earlier day
+        // can be moved by this very change into a later one, where it adds to
+        // that day's row, not to the row it left: its banked time is that day's
+        // other runs of the same row.
+        let mut row_day = row.spent_date;
+        if latest.is_running() {
+            let landing = CalendarDate::of(
+                offset_by(now, -wanted).max(row_day.start_of_day(&zone)),
+                &zone,
+            );
+            if landing != row_day {
+                let state = inner.state.lock().unwrap();
+                older = state
+                    .runs
+                    .iter()
+                    .chain(&state.context)
+                    .filter(|run| {
+                        run.id != latest.id && run.same_row_as(&latest) && run.day(&zone) == landing
+                    })
+                    .map(|run| run.seconds(now))
+                    .sum();
+                wanted = (hours * 3600.0 - older).max(0.0).round();
+                row_day = landing;
+            }
+        }
+        let mut mutations = Vec::new();
+        let mut logged = None;
+        if latest.is_running() {
+            let midnight = row_day.start_of_day(&zone);
+            let from_now = offset_by(now, -wanted);
+            let begin = from_now.max(midnight);
+            mutations.push(Mutation::Update {
+                id: latest.id,
+                notes: None,
+                target: None,
+                begin: Some(begin),
+                end: None,
+            });
+            if from_now < midnight {
+                let rest = seconds_between(from_now, midnight);
+                let local = Uuid::new_v4();
+                logged = Some((local, midnight, offset_by(midnight, rest)));
+                mutations.push(Mutation::Create {
+                    local,
+                    target: latest.target(),
+                    notes: latest.notes.clone(),
+                    begin: midnight,
+                    end: Some(offset_by(midnight, rest)),
+                    logged: true,
+                });
+            }
+            inner.update_queued(|state, queued| {
+                queued.extend(mutations);
+                change_run(state, latest.id, now, |run| {
+                    run.begin = begin;
+                    run.is_pending = true;
+                });
+                if let Some((local, begin, end)) = logged {
+                    state.runs.push(Run {
+                        id: EntryId::Local(local),
+                        begin,
+                        end: Some(end),
+                        is_logged: true,
+                        is_pending: true,
+                        updated_at: now,
+                        ..latest.clone()
+                    });
+                }
+                note_last_activity(state, state.today(now));
+            });
+            self.restart_clock();
+        } else {
+            let end = offset_by(latest.begin, wanted);
+            mutations.push(Mutation::Update {
+                id: latest.id,
+                notes: None,
+                target: None,
+                begin: None,
+                end: Some(end),
+            });
+            inner.update_queued(|state, queued| {
+                queued.extend(mutations);
+                change_run(state, latest.id, now, |run| {
+                    run.end = Some(end);
+                    run.is_pending = true;
+                })
+            });
+        }
+        self.queue_changed().await;
+    }
+
+    /// Deletes every run of `entry`'s row.
+    pub async fn delete(&self, entry: &TrackedEntry) {
         if entry.is_locked {
             return;
         }
         let inner = &self.inner;
         let now = inner.clock.now();
-        // Typing onto a running timer replaces the total and keeps it counting:
-        // getting out of an untracked hour-long meeting and typing "1" must not also
-        // stop the clock. Harvest agrees: patching a live entry's hours sets the
-        // total and restarts its measurement from the moment the patch lands, which
-        // is why the queued mutation carries when the user chose the number.
-        if entry.is_running {
-            let today = inner.clock.today();
-            inner.update(|state| {
-                mutate_locally(state, entry.id, now, |entry| {
-                    entry.banked_hours = hours;
-                    entry.timer_started_at = Some(now);
-                    entry.is_pending = true;
-                });
-                note_last_activity(state, today);
-            });
-            self.restart_clock();
-            self.enqueue(vec![Mutation::Adjust {
-                id: entry.id,
-                hours,
-                as_of: now,
-            }])
-            .await;
-            return;
-        }
-        inner.update(|state| {
-            mutate_locally(state, entry.id, now, |entry| {
-                entry.banked_hours = hours;
-                entry.is_running = false;
-                entry.timer_started_at = None;
-                entry.is_pending = true;
-            })
-        });
-        self.enqueue(vec![Mutation::Update {
-            id: entry.id,
-            notes: None,
-            hours: Some(hours),
-            target: None,
-        }])
-        .await;
-    }
-
-    pub async fn delete(&self, entry: &TrackedEntry) {
-        if entry.is_locked {
-            return;
-        }
-        let today = self.inner.clock.today();
-        self.inner.update(|state| {
-            state.entries.retain(|candidate| candidate.id != entry.id);
+        let deleted = inner.update_queued(|state, queued| {
+            let Some(row) = state.row(entry, &inner.queue) else {
+                return false;
+            };
+            if row.is_locked {
+                return false;
+            }
+            state.runs.retain(|run| !row.runs.contains(&run.id));
             // The menu bar's memory of today goes too, or "start on today" would
-            // resume the deleted entry instead of creating one: the queue would
-            // send the delete, then a restart Harvest refuses, and the new timer
-            // would never exist.
+            // carry on the deleted row instead of starting one.
             if state
                 .last_active_today
                 .as_ref()
-                .is_some_and(|recent| recent.id == entry.id)
+                .is_some_and(|recent| recent.id == row.id || recent.runs.contains(&row.id))
             {
                 state.last_active_today = None;
-                note_last_activity(state, today);
             }
+            note_last_activity(state, state.today(now));
+            queued.extend(row.runs.iter().map(|id| Mutation::Delete { id: *id }));
+            !row.runs.is_empty()
         });
-        self.enqueue(vec![Mutation::Delete { id: entry.id }]).await;
+        if deleted {
+            self.queue_changed().await;
+        }
     }
 
     // MARK: Absences
 
     /// Applies what the user chose about a timer that ran while nobody was here.
     ///
-    /// Every outcome is an ordinary mutation carrying explicit hours, which is the
-    /// whole reason trimming needs no new machinery: the queue already knows how to
-    /// send an honest total for work that finished long before the request lands.
+    /// Each outcome ends the running entry where the user left, and carrying on
+    /// starts a new one where they came back: Kimai keeps runs, so the absence
+    /// simply isn't in either.
     pub async fn resolve(
         &self,
         absence: &Absence,
@@ -1393,35 +1827,34 @@ impl TimeTracker {
         resolution: &AbsenceResolution,
     ) {
         // The question can sit on screen for hours, and in that time the entry can
-        // be stopped from a phone, edited on the web, or deleted. Answer for the
-        // entry as it is now: the captured copy is only a record of what was asked
-        // about. An entry that is gone, or no longer running, is no longer ours to
-        // trim. One started offline may have had its create land since the
-        // question was asked, and so be known by its Harvest id now.
-        let earned = self.inner.queue.server_id(entry.id).map(EntryId::Server);
-        let state = self.state();
-        let Some(entry) = state
-            .entries
-            .iter()
-            .find(|candidate| candidate.id == entry.id || Some(candidate.id) == earned)
-            .cloned()
-        else {
+        // be stopped elsewhere, edited on the web, or deleted. Answer for the row
+        // as it is now: the captured copy is only a record of what was asked
+        // about. A row that is gone, or no longer running, is no longer ours to
+        // trim.
+        let (row, seen_elsewhere) = {
+            let state = self.inner.state.lock().unwrap();
+            (
+                state.row(entry, &self.inner.queue),
+                state.seen_elsewhere.clone(),
+            )
+        };
+        let Some(row) = row else {
             return;
         };
         // Withdrawn since it was asked, because another machine turned out to have
         // seen the user during it, the question has no answer: answered before
         // the window caught up, it must not trim time that machine saw worked.
-        if covered_elsewhere(absence, &state.seen_elsewhere) > LATE_EVIDENCE_SLACK {
+        if covered_elsewhere(absence, &seen_elsewhere) > LATE_EVIDENCE_SLACK {
             log::info!("not answering: another machine saw the user during this absence");
             return;
         }
-        if entry.is_locked {
+        if row.is_locked {
             return;
         }
-        // `None` means this machine has no standing to speak for the entry.
-        let Some(trimmed) = absence.trimmed_hours(&entry) else {
+        // `None` means this machine has no standing to speak for the row.
+        if absence.trimmed_hours(&row).is_none() {
             return;
-        };
+        }
 
         match resolution {
             // Keep says the user worked through it, so the other machines are told,
@@ -1433,139 +1866,75 @@ impl TimeTracker {
                 }
             }
             AbsenceResolution::TrimAndContinue => {
-                self.trim(&entry, trimmed, absence.began, Some(absence.ended))
+                self.trim(&row, absence.began, Some(absence.ended), None)
                     .await;
             }
             AbsenceResolution::TrimAndStop => {
-                self.trim(&entry, trimmed, absence.began, None).await;
+                self.trim(&row, absence.began, None, None).await;
             }
             AbsenceResolution::TrimAndLog(target) => {
-                // Carrying on would bank today's work onto a day that is over, so an
-                // entry from an earlier day stops here just as `TrimAndStop` would.
-                let resumes_at =
-                    (entry.spent_date == self.inner.clock.today()).then_some(absence.ended);
-                self.trim(&entry, trimmed, absence.began, resumes_at).await;
-                self.log_absence(absence, target).await;
+                self.trim(
+                    &row,
+                    absence.began,
+                    Some(absence.ended),
+                    Some((absence, target)),
+                )
+                .await;
             }
         }
     }
 
+    /// Ends `row`'s running run at `left_at`, and when `resuming_at` is given,
+    /// starts a new run in the row from then. `logging` records the absence
+    /// itself (see `log_absence`), queued last, with them.
     async fn trim(
         &self,
-        entry: &TrackedEntry,
-        hours: f64,
+        row: &TrackedEntry,
         left_at: Timestamp,
         resuming_at: Option<Timestamp>,
+        logging: Option<(&Absence, &TimerTarget)>,
     ) {
         let inner = &self.inner;
         let now = inner.clock.now();
-        let today = inner.clock.today();
-        inner.update(|state| {
-            mutate_locally(state, entry.id, now, |entry| {
-                entry.banked_hours = hours;
-                entry.is_running = resuming_at.is_some();
-                entry.timer_started_at = resuming_at;
-                entry.is_pending = true;
-            });
-            note_last_activity(state, today);
+        // Everything goes in under one hold of the state, queued together, then
+        // sent: enqueueing one at a time syncs in between, so a quit in that
+        // window would persist a stop with no start behind it, and leave a timer
+        // the user asked to keep running stopped, or the absence they asked to
+        // log unlogged.
+        inner.update_queued(|state, queued| {
+            if let Some(running) = state.runs_of(row).into_iter().find(Run::is_running) {
+                queued.extend(inner.stop_run(state, running.id, left_at));
+                if let Some(resumed_at) = resuming_at {
+                    let local = Uuid::new_v4();
+                    state.runs.push(Run {
+                        id: EntryId::Local(local),
+                        begin: resumed_at,
+                        end: None,
+                        is_pending: true,
+                        is_logged: false,
+                        updated_at: now,
+                        ..running.clone()
+                    });
+                    queued.push(Mutation::Create {
+                        local,
+                        target: running.target(),
+                        notes: running.notes.clone(),
+                        begin: resumed_at,
+                        end: None,
+                        logged: false,
+                    });
+                }
+                note_last_activity(state, state.today(now));
+            }
+            if let Some((absence, target)) = logging {
+                queued.push(log_absence(state, now, absence, target));
+            }
         });
         self.restart_clock();
-
-        // A create that has not reached Harvest yet carries its hours in its own
-        // start and end, so the trim amends that create rather than correcting an
-        // entry Harvest has never heard of.
-        let amended = match entry.id {
-            EntryId::Local(local) => inner.queue.amend_create(local, Some(left_at)),
-            EntryId::Server(_) => false,
-        };
-
-        // Harvest's copy of the timer is still running and still counting the
-        // absence, so continuing is not one operation but three: stop it, correct
-        // the total, start it again from the moment they came back.
-        let mut mutations = vec![if amended {
-            // The create now ends where they left, but it still reports the hours as
-            // the span from its start, which silently includes any pause taken
-            // before the queue ever drained. Send the total we measured instead.
-            Mutation::Update {
-                id: entry.id,
-                notes: None,
-                hours: Some(hours),
-                target: None,
-            }
-        } else {
-            Mutation::Stop {
-                id: entry.id,
-                hours,
-                run: self.stopped_run(entry, left_at),
-            }
-        }];
-        if let Some(resumed_at) = resuming_at {
-            // Safe for an amended create too: the queue drains in order and rewrites
-            // the local id once the create comes back with a real one.
-            mutations.push(Mutation::Restart {
-                id: entry.id,
-                resumed_at,
-                banked_hours: hours,
-            });
-        }
-        // Queued together, then sent: enqueueing one at a time syncs in between, so
-        // a quit in that window would persist a stop with no restart behind it and
-        // leave a timer the user asked to keep running stopped instead.
-        self.enqueue(mutations).await;
-    }
-
-    /// Records the absence itself against another target: the meeting you were
-    /// actually in while the timer sat on something else.
-    async fn log_absence(&self, absence: &Absence, target: &TimerTarget) {
-        // The absence's own day. A timer left running overnight belongs to
-        // yesterday; the meeting that interrupted it this morning does not.
-        let spent_date = absence.day(&self.inner.clock.time_zone());
-        let local = Uuid::new_v4();
-        let now = self.inner.clock.now();
-        self.inner.update(|state| {
-            if spent_date == state.day {
-                state.entries.insert(
-                    0,
-                    TrackedEntry {
-                        id: EntryId::Local(local),
-                        project: target.project.clone(),
-                        task: target.task.clone(),
-                        client: target.client.clone(),
-                        notes: None,
-                        spent_date,
-                        banked_hours: absence.duration() / 3600.0,
-                        is_running: false,
-                        timer_started_at: None,
-                        is_locked: false,
-                        is_billable: true,
-                        is_pending: true,
-                        updated_at: now,
-                    },
-                );
-            }
-            note_recent(state, target);
-        });
-        self.enqueue(vec![Mutation::Create {
-            local,
-            target: target.clone(),
-            spent_date,
-            notes: None,
-            started_at: absence.began,
-            ended_at: Some(absence.ended),
-        }])
-        .await;
+        self.queue_changed().await;
     }
 
     // MARK: Local bookkeeping
-
-    /// Queues a whole sequence before draining, so a sequence that only makes sense
-    /// together is never half persisted.
-    async fn enqueue(&self, mutations: Vec<Mutation>) {
-        for mutation in mutations {
-            self.inner.queue.enqueue(mutation);
-        }
-        self.queue_changed().await;
-    }
 
     async fn queue_changed(&self) {
         let pending = self.inner.queue.count() as u32;
@@ -1600,8 +1969,100 @@ impl TimeTracker {
     }
 }
 
+/// The list query for the entries that began from the start of `first` to the end
+/// of `last`, as wall-clock times in the user's zone.
+fn day_query(first: CalendarDate, last: CalendarDate) -> TimesheetQuery {
+    TimesheetQuery {
+        begin: Some(first.civil().to_datetime(Time::midnight())),
+        end: Some(last.civil().to_datetime(Time::constant(23, 59, 59, 0))),
+        ..TimesheetQuery::default()
+    }
+}
+
+/// `project`'s budget, with what `timesheets` spent of it at `now`. A time budget
+/// counts every entry, a running one up to now; a money budget counts what the
+/// billable entries earn. When a project has both, the time budget is shown.
+fn project_budget(
+    project: &Project,
+    customer: Option<&Customer>,
+    timesheets: &[Timesheet],
+    now: Timestamp,
+) -> ProjectBudget {
+    let (basis, total, spent) = if project.time_budget > 0 {
+        let seconds: f64 = timesheets
+            .iter()
+            .map(|timesheet| {
+                seconds_between(timesheet.begin, timesheet.end.unwrap_or(now)).max(0.0)
+            })
+            .sum();
+        (
+            BudgetBasis::Project,
+            project.time_budget as f64 / 3600.0,
+            seconds / 3600.0,
+        )
+    } else {
+        let earned: f64 = timesheets
+            .iter()
+            .filter(|timesheet| timesheet.billable)
+            .filter_map(|timesheet| timesheet.rate)
+            .sum();
+        (BudgetBasis::ProjectCost, project.budget, earned)
+    };
+    ProjectBudget {
+        client_id: customer.map(|customer| customer.id),
+        client_name: customer.map(|customer| customer.name.clone()),
+        budget_is_monthly: project.budget_type.as_deref() == Some("month"),
+        currency_code: customer.and_then(|customer| customer.currency.clone()),
+        ..ProjectBudget::new(
+            project.id,
+            project.name.clone(),
+            basis,
+            Some(total),
+            Some(spent),
+            Some(total - spent),
+        )
+    }
+}
+
 /// Counts one sync in flight for as long as it lives.
 struct InFlight<'a>(&'a AtomicUsize);
+
+/// Records the absence itself against another target, with its real start and
+/// end: the meeting you were actually in while the timer sat on something else.
+/// Returns the create, for the caller to queue with the trim.
+fn log_absence(
+    state: &mut State,
+    now: Timestamp,
+    absence: &Absence,
+    target: &TimerTarget,
+) -> Mutation {
+    let local = Uuid::new_v4();
+    if absence.day(&state.zone) == state.day {
+        state.runs.push(Run {
+            id: EntryId::Local(local),
+            project: target.project.clone(),
+            task: target.task.clone(),
+            client: target.client.clone(),
+            notes: String::new(),
+            begin: absence.began,
+            end: Some(absence.ended),
+            is_locked: false,
+            is_billable: true,
+            is_logged: true,
+            is_pending: true,
+            updated_at: now,
+        });
+    }
+    note_recent(state, target);
+    Mutation::Create {
+        local,
+        target: target.clone(),
+        notes: String::new(),
+        begin: absence.began,
+        end: Some(absence.ended),
+        logged: true,
+    }
+}
 
 impl<'a> InFlight<'a> {
     fn enter(count: &'a AtomicUsize) -> Self {
@@ -1632,6 +2093,7 @@ impl Drop for CredentialChange<'_> {
             // could drain under the token just refused.
             if let Some(previous) = self.previous_credentials.take() {
                 self.inner.client.set_credentials(previous);
+                self.inner.scope.fetch_add(1, Ordering::SeqCst);
             }
             let previous_connection = self.previous_connection.clone();
             self.inner
@@ -1671,7 +2133,7 @@ async fn tick(weak: Weak<Inner>) {
         tokio::time::sleep(Duration::from_secs(interval)).await;
         let Some(inner) = weak.upgrade() else { return };
         let now = inner.clock.now();
-        let today = inner.clock.today();
+        let today = inner.today();
         let rolled_over = inner.update(|state| {
             state.now = now;
             !state.is_pinned_to_day && state.day != today
@@ -1684,18 +2146,22 @@ async fn tick(weak: Weak<Inner>) {
 }
 
 impl Inner {
+    /// Today in the account's zone.
+    fn today(&self) -> CalendarDate {
+        self.state.lock().unwrap().today(self.clock.now())
+    }
+
     fn snapshot_of(&self, state: &State) -> TrackerState {
         TrackerState {
             revision: self.revision.load(Ordering::SeqCst),
             connection: state.connection.clone(),
-            user: state.user.clone(),
-            company: state.company.clone(),
+            account: state.account.clone(),
             targets: state.targets.clone(),
             entries: state.entries.clone(),
             recent_targets: state.recent_targets.clone(),
             frequent_targets: state.frequent_targets.clone(),
             day: state.day,
-            today: self.clock.today(),
+            today: state.today(self.clock.now()),
             last_synced_at: state.last_synced_at,
             pending_count: state.pending_count,
             budgets: state.budgets.clone(),
@@ -1705,11 +2171,12 @@ impl Inner {
         }
     }
 
-    /// Applies `change` to the state, then tells the observer.
+    /// Applies `change` to the state, rebuilds the rows, then tells the observer.
     fn update<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
         let result = {
             let mut state = self.state.lock().unwrap();
             let result = change(&mut state);
+            state.rebuild();
             // Under the lock, so revisions advance in the order changes were made.
             self.revision.fetch_add(1, Ordering::SeqCst);
             result
@@ -1718,12 +2185,56 @@ impl Inner {
         result
     }
 
+    /// Applies `change` to the state and queues the mutations it pushes, both
+    /// under the state's lock, in that order of locks everywhere: state, then
+    /// queue. A refresh merging the server's list reads the queue under the
+    /// state lock to tell which local runs the server has yet to hear of. Were a
+    /// run put in the state and its mutation queued in two steps, the merge could
+    /// run between them and drop the run. The caller then calls `queue_changed`.
+    fn update_queued<T>(&self, change: impl FnOnce(&mut State, &mut Vec<Mutation>) -> T) -> T {
+        self.update(|state| {
+            let mut mutations = Vec::new();
+            let result = change(state, &mut mutations);
+            for mutation in mutations {
+                self.queue.enqueue(mutation);
+            }
+            result
+        })
+    }
+
+    /// Ends run `id` locally at `stopped_at` and returns the mutation that records
+    /// it, or `None` when a still-queued create absorbed the stop instead. Called
+    /// inside `update_queued`.
+    ///
+    /// The time measured here is what counts; Kimai's own stop of a running entry,
+    /// when another is created, uses the server's clock whenever the request lands.
+    /// That is why switching timers queues this rather than leaning on it.
+    fn stop_run(&self, state: &mut State, id: EntryId, stopped_at: Timestamp) -> Option<Mutation> {
+        let now = self.clock.now();
+        change_run(state, id, now, |run| {
+            run.end = Some(stopped_at.max(run.begin));
+            run.is_pending = true;
+        });
+        if let EntryId::Local(local) = id
+            && self.queue.amend_create(local, stopped_at)
+        {
+            return None;
+        }
+        Some(Mutation::Stop { id, stopped_at })
+    }
+
     fn changed(&self) {
         let peers = self.peers.lock().unwrap().clone();
         if let Some(peers) = peers {
             // Read first: saving the log under the state's lock would hold every
             // other caller up for a disk write.
-            let user = self.state.lock().unwrap().user.as_ref().map(|user| user.id);
+            let user = self
+                .state
+                .lock()
+                .unwrap()
+                .account
+                .as_ref()
+                .map(|account| account.user_id);
             peers.set_user(user);
         }
         let observer = self.observer.lock().unwrap().clone();
@@ -1733,10 +2244,10 @@ impl Inner {
         }
     }
 
-    fn note_sync_failure(&self, error: &HarvestError) {
+    fn note_sync_failure(&self, error: &ServerError) {
         log::error!("sync failed: {error}");
         self.update(|state| {
-            state.connection = if *error == HarvestError::Unauthorized {
+            state.connection = if *error == ServerError::Unauthorized {
                 Connection::NeedsCredentials
             } else {
                 Connection::Offline {
@@ -1750,22 +2261,19 @@ impl Inner {
     ///
     /// Shared by `disconnect` and `connect`, because credentials changing means the
     /// same thing in both directions: nothing already on screen is known to describe
-    /// the new ones. Clearing only the probe state was worse than clearing none of
-    /// it: the panel kept the previous account's budgets, and a transient failure on
-    /// the next report left them there, since a budget refresh only overwrites on
-    /// success. The cache goes too, or the same stale data returns at the next
+    /// the new ones. The cache goes too, or the same stale data returns at the next
     /// launch.
     fn forget_account_data(&self, state: &mut State) {
         self.snapshots.clear();
-        state.user = None;
-        state.company = None;
+        state.account = None;
+        state.zone = self.clock.time_zone();
         state.targets.clear();
-        state.entries.clear();
+        state.runs.clear();
+        state.context.clear();
         state.recent_targets.clear();
         state.frequent_targets.clear();
         state.budgets.clear();
-        state.currencies.clear();
-        state.currencies_refused = false;
+        state.catalog = Catalog::default();
         state.last_active_today = None;
         state.account_data_fetched_at = None;
         state.budget_availability = BudgetAvailability::Unknown;
@@ -1800,24 +2308,30 @@ impl Inner {
         last_started.is_none_or(|started| seconds_between(started, self.clock.now()) >= interval)
     }
 
-    /// Restores the cache, if it belongs to the login's user. `has_login` says a
-    /// login is stored: one whose user is not known yet vouches for no cache.
-    fn apply_cached_snapshot(&self, has_login: bool) {
+    /// Restores the cache, if it belongs to the login's user on the login's
+    /// server. `login` is the stored login's credentials: one whose user is not
+    /// known yet vouches for no cache.
+    fn apply_cached_snapshot(&self, login: Option<&Credentials>) {
         let Some(snapshot) = self.snapshots.load() else {
             return;
         };
         // A cache written for anyone but the login's user describes someone else's
         // timesheet, however it came to be left behind. With credentials whose user
         // is not known, no cache can be vouched for.
-        let vouched = match *self.known_user.lock().unwrap() {
-            Some(known) => snapshot.user.as_ref().map(|user| user.id) == Some(known),
-            None => !has_login,
+        let vouched = match (*self.known_user.lock().unwrap(), login) {
+            (Some(known), Some(login)) => snapshot.account.as_ref().is_some_and(|account| {
+                account.user_id == known && server_key(&account.server) == server_key(&login.server)
+            }),
+            (_, None) => true,
+            (None, Some(_)) => false,
         };
         if !vouched {
             log::info!("the cache is not the stored login's; starting without it");
             self.snapshots.clear();
             return;
         }
+        let fallback = self.clock.time_zone();
+        let now = self.clock.now();
         self.update(|state| {
             let by_id: HashMap<String, &TimerTarget> = snapshot
                 .targets
@@ -1834,25 +2348,31 @@ impl Inner {
                 .iter()
                 .filter_map(|id| by_id.get(id).map(|target| (*target).clone()))
                 .collect();
-            state.user = snapshot.user.clone();
-            state.company = snapshot.company.clone();
+            if let Some(account) = &snapshot.account {
+                state.zone = account.zone(fallback);
+            }
+            state.account = snapshot.account.clone();
+            state.day = state.today(now);
             state.targets = snapshot.targets.clone();
             let day = state.day;
-            state.entries = snapshot
-                .entries
+            let zone = state.zone.clone();
+            state.runs = snapshot
+                .runs
                 .iter()
-                .filter(|entry| entry.spent_date == day || entry.is_running)
+                .filter(|run| run.day(&zone) == day || run.is_running())
                 .cloned()
                 .collect();
             // Restored so the panel draws a budget immediately, but deliberately
-            // without restoring the probe: an empty cache cannot tell "this account
-            // has none" from "not asked yet", so the next sync asks again.
+            // without restoring the refresh's clock: an empty cache cannot tell
+            // "this account has none" from "not asked yet", so the next sync asks
+            // again.
             state.budgets = snapshot
                 .budgets
                 .iter()
                 .map(|budget| (budget.project_id, budget.clone()))
                 .collect();
             state.last_synced_at = snapshot.saved_at;
+            note_last_activity(state, state.today(now));
         });
     }
 
@@ -1860,10 +2380,9 @@ impl Inner {
         let snapshot = {
             let state = self.state.lock().unwrap();
             CachedSnapshot {
-                user: state.user.clone(),
-                company: state.company.clone(),
+                account: state.account.clone(),
                 targets: state.targets.clone(),
-                entries: state.entries.clone(),
+                runs: state.runs.clone(),
                 recent_target_ids: state.recent_targets.iter().map(TimerTarget::id).collect(),
                 frequent_target_ids: state.frequent_targets.iter().map(TimerTarget::id).collect(),
                 budgets: state.budgets.values().cloned().collect(),
@@ -1876,41 +2395,16 @@ impl Inner {
     }
 }
 
-/// A timer started on another day still belongs in the menu bar, so it is folded
-/// into the visible day's list even when it is not from that day.
-fn merge(day_entries: &[TimeEntry], running: Option<&TimeEntry>) -> Vec<TrackedEntry> {
-    let mut tracked: Vec<TrackedEntry> =
-        day_entries.iter().map(TrackedEntry::from_harvest).collect();
-    if let Some(running) = running
-        && !tracked
-            .iter()
-            .any(|entry| entry.id == EntryId::Server(running.id))
-    {
-        tracked.insert(0, TrackedEntry::from_harvest(running));
-    }
-    tracked.sort_by(|lhs, rhs| {
-        rhs.is_running
-            .cmp(&lhs.is_running)
-            .then(rhs.updated_at.cmp(&lhs.updated_at))
-    });
-    tracked
-}
-
-fn mutate_locally(
-    state: &mut State,
-    id: EntryId,
-    now: Timestamp,
-    change: impl FnOnce(&mut TrackedEntry),
-) {
-    let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == id) else {
+/// Applies `change` to run `id`, if the tracker holds it.
+fn change_run(state: &mut State, id: EntryId, now: Timestamp, change: impl FnOnce(&mut Run)) {
+    let Some(run) = state.runs.iter_mut().find(|run| run.id == id) else {
         return;
     };
-    change(entry);
+    change(run);
     // A local change is an update, and recency decides what the menu bar offers:
     // without this, stopping a long-running timer offline reads as hours-old
-    // activity and the resume button vanishes. The next sync brings Harvest's own
-    // timestamp, which says the same thing.
-    entry.updated_at = now;
+    // activity and the resume button vanishes.
+    run.updated_at = now;
 }
 
 fn note_recent(state: &mut State, target: &TimerTarget) {
@@ -1931,46 +2425,38 @@ struct RunningEntry {
 impl Noticeboard for RunningEntry {
     async fn running(&self) -> Result<Option<Posted>, String> {
         let inner = self.inner.upgrade().ok_or("the tracker has gone")?;
-        let (user_id, is_running) = {
-            let state = inner.state.lock().unwrap();
-            (
-                state.user.as_ref().map(|user| user.id),
-                state.entries.iter().any(|entry| entry.is_running),
-            )
-        };
+        let is_running = inner.state.lock().unwrap().running_run().is_some();
         // Nothing running as far as this machine knows: no request. A timer
         // started elsewhere shows up at the next probe, within a minute or five,
         // and is shared from then on.
-        let Some(user_id) = user_id.filter(|_| is_running) else {
+        if !is_running {
             return Ok(None);
-        };
-        let entry = inner
+        }
+        let active = inner
             .client
-            .running_time_entry(user_id)
+            .active_timesheets()
             .await
             .map_err(|error| error.to_string())?;
-        Ok(entry.and_then(|entry| {
-            Some(Posted {
-                entry_id: entry.id,
-                timer_started_at: entry.timer_started_at?,
-                reference: entry.external_reference,
-            })
+        Ok(active.into_iter().next().map(|entry| Posted {
+            entry_id: entry.id,
+            timer_started_at: entry.begin,
+            presence: entry.meta(fields::PRESENCE).map(str::to_string),
         }))
     }
 
-    async fn post(&self, entry_id: i64, reference: &ExternalReference) -> Result<(), String> {
+    async fn post(&self, entry_id: i64, presence: &str) -> Result<(), String> {
         let inner = self.inner.upgrade().ok_or("the tracker has gone")?;
         let entry = inner
             .client
-            .set_external_reference(entry_id, reference)
+            .set_meta(entry_id, fields::PRESENCE, presence)
             .await
             .map_err(|error| error.to_string())?;
         // Stopped between the read and the write: a finished entry carries
         // nothing, so the write is undone.
-        if !entry.is_running {
+        if !entry.is_running() {
             inner
                 .client
-                .remove_external_reference(entry_id)
+                .set_meta(entry_id, fields::PRESENCE, "")
                 .await
                 .map_err(|error| error.to_string())?;
         }
@@ -1986,43 +2472,47 @@ impl Noticeboard for RunningEntry {
     }
 }
 
-/// Swaps local placeholder ids for the Harvest ids their creates earned, without
-/// waiting for the refetch: otherwise a stop in that window targets an id the server
-/// has never heard of.
+/// Swaps local ids for the server ids their creates earned, without waiting for
+/// the refetch: otherwise a stop in that window targets an id the server has
+/// never heard of.
 fn adopt(state: &mut State, resolved: &HashMap<Uuid, i64>) {
     if resolved.is_empty() {
         return;
     }
-    for entry in &mut state.entries {
-        if let EntryId::Local(local) = entry.id
+    let swap = |id: &mut EntryId| {
+        if let EntryId::Local(local) = *id
             && let Some(&server_id) = resolved.get(&local)
         {
-            entry.id = EntryId::Server(server_id);
-            entry.is_pending = false;
+            *id = EntryId::Server(server_id);
+            true
+        } else {
+            false
+        }
+    };
+    for run in &mut state.runs {
+        if swap(&mut run.id) {
+            run.is_pending = false;
         }
     }
-    if let Some(recent) = &mut state.last_active_today
-        && let EntryId::Local(local) = recent.id
-        && let Some(&server_id) = resolved.get(&local)
-    {
-        recent.id = EntryId::Server(server_id);
+    if let Some(recent) = &mut state.last_active_today {
+        swap(&mut recent.id);
+        for id in &mut recent.runs {
+            swap(id);
+        }
     }
 }
 
 /// Remembers the most recent thing worked on today, for the menu bar.
 fn note_last_activity(state: &mut State, today: CalendarDate) {
-    // Only today's running timer is today's activity: a past day's entry resumed on
-    // its own day must not evict what the menu bar knows about today, or stopping it
-    // strands a running copy nothing can resume.
+    state.rebuild();
+    // Only today's running timer is today's activity: a past day's row must not
+    // evict what the menu bar knows about today.
     if let Some(running) = state.entries.iter().find(|entry| entry.is_running)
         && running.spent_date == today
     {
         state.last_active_today = Some(running.clone());
         return;
     }
-    // Judged by the entry's own date, not the visible day: a timer started "on today
-    // instead" lives in a past day's list, and stopping it there must still leave it
-    // one click away, not strand a stale running copy here.
     let stopped = state
         .entries
         .iter()
@@ -2038,7 +2528,7 @@ fn note_last_activity(state: &mut State, today: CalendarDate) {
     }
 }
 
-/// Drops recents for projects the user is no longer assigned to.
+/// Drops recents for targets a timer may no longer start on.
 fn prune_recents(state: &mut State) {
     if state.targets.is_empty() {
         return;
@@ -2052,19 +2542,15 @@ fn prune_recents(state: &mut State) {
 /// Ranks project and task pairs by how much the user really works on them.
 ///
 /// Frequency alone would pin last quarter's project to the top for weeks after it
-/// ended; recency alone would let one stray entry outrank a daily habit. Each entry
+/// ended; recency alone would let one stray entry outrank a daily habit. Each run
 /// contributes a weight that falls off with its age, so the ordering follows what
 /// someone is working on now without forgetting the whole quarter.
-pub fn rank_by_usage(entries: &[TimeEntry], today: CalendarDate) -> Vec<TimerTarget> {
+pub fn rank_by_usage(runs: &[Run], today: CalendarDate, zone: &TimeZone) -> Vec<TimerTarget> {
     let mut scores: HashMap<String, f64> = HashMap::new();
     let mut targets: HashMap<String, TimerTarget> = HashMap::new();
-    for entry in entries {
-        let target = TimerTarget {
-            project: entry.project.clone(),
-            task: entry.task.clone(),
-            client: entry.client.clone(),
-        };
-        let days_ago = f64::from(today.days_since(entry.spent_date).max(0));
+    for run in runs {
+        let target = run.target();
+        let days_ago = f64::from(today.days_since(run.day(zone)).max(0));
         *scores.entry(target.id()).or_default() += (-days_ago / HALF_LIFE_DAYS).exp();
         targets.insert(target.id(), target);
     }

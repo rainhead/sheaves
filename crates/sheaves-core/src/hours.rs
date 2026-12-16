@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// How the account prefers to see durations. Harvest reports this as `time_format`.
+/// How durations are shown: as hours and minutes, or as a decimal number of hours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "snake_case")]
 pub enum HoursFormat {
@@ -15,6 +15,14 @@ pub enum HoursFormat {
 }
 
 impl HoursFormat {
+    /// The format to show `account`'s durations in. Kimai has no account-wide
+    /// setting for it, so every account, and the state before one is known, gets
+    /// hours and minutes, as the Harvest account Sheaves replaced did. Both shells
+    /// ask here, so a setting added later changes them together.
+    pub fn for_account(_account: Option<&crate::tracker::Account>) -> Self {
+        HoursFormat::HoursMinutes
+    }
+
     /// The account's format, or hours and minutes when it names none we know.
     pub fn from_time_format(time_format: Option<&str>) -> Self {
         match time_format {
@@ -139,6 +147,27 @@ impl HoursEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both shells ask the core, and Kimai gives no account a setting for it, so
+    /// the answer is the same with an account and before one is known.
+    #[test]
+    fn durations_show_as_hours_and_minutes_for_every_account() {
+        use crate::calendar_date::Weekday;
+        use crate::tracker::Account;
+        let account = Account {
+            user_id: 2,
+            name: "Peter".to_string(),
+            server: "https://kimai.example".to_string(),
+            time_zone: "America/Los_Angeles".to_string(),
+            week_start: Weekday::Monday,
+            weekly_capacity_hours: 40.0,
+        };
+        assert_eq!(
+            HoursFormat::for_account(Some(&account)),
+            HoursFormat::HoursMinutes
+        );
+        assert_eq!(HoursFormat::for_account(None), HoursFormat::HoursMinutes);
+    }
 
     mod hours_edit {
         use super::*;

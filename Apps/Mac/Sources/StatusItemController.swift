@@ -152,7 +152,7 @@ final class StatusItemController {
     /// Monospaced digits, so a ticking total does not jiggle the whole menu bar.
     private func title(for activity: TimeTracker.Activity) -> NSAttributedString {
         guard let entry = activity.entry else { return NSAttributedString(string: "") }
-        let hours = entry.hours(asOf: tracker.now).formattedHours(HoursFormat(company: tracker.company))
+        let hours = entry.hours(asOf: tracker.now).formattedHours(HoursFormat(account: tracker.account))
         return NSAttributedString(
             string: " \(shortened(entry.project.name))  \(hours)",
             attributes: [
