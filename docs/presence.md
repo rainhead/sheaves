@@ -32,9 +32,9 @@ observed only so the question can be asked on waking, rather than up to a poll l
 ## Why the microphone
 
 Idle detection that watches only the keyboard and mouse treats an hour of Zoom as an
-hour at lunch. Harvest's own client does exactly this — its `IdleTimer` reads HID
-idle time and nothing else — which is why it interrupts calls, and why this app
-bothers to do anything different.
+hour at lunch. Harvest's own client, which Sheaves replaced, did exactly this — its
+`IdleTimer` reads HID idle time and nothing else — which is why it interrupted
+calls, and why this app bothers to do anything different.
 
 `kAudioDevicePropertyDeviceIsRunningSomewhere` asks whether a *device* is running,
 not what it is carrying. Reading it needs no microphone entitlement, prompts for no
@@ -101,30 +101,34 @@ never do.
 
 One machine's idle time says nothing about another's. Each instance keeps a log of
 when it saw the user over the last day: every moment of evidence above, with gaps
-shorter than the threshold joined. The machines share these logs through Harvest,
+shorter than the threshold joined. The machines share these logs through Kimai,
 on the running time entry, so they need no network of their own and nobody has to
 name the other machines.
 
-**If you followed a link here from a time entry in Harvest:** the entry's external
-reference, which Harvest shows as an icon, is Sheaves writing down when each of your
-machines saw you while that timer ran. It reads something like
+**If you followed a link here from a time entry in Kimai:** the entry's
+`sheaves_presence` custom field, a hidden field the Sheaves plugin adds to every
+entry, is Sheaves writing down when each of your machines saw you while that
+timer ran. (Entries before the move to Kimai kept it in Harvest's external
+reference instead.) It reads something like
 `1;tq3c0;a7bq:1o-3c;k3x9:0-1o.3c-50`: a version, a starting minute, and for each
 machine (named by a random id) the stretches it saw you in, as minutes from that
 start, in base 36. It is rewritten about once a minute while you are at a machine
 and removed when Sheaves stops the timer. It is on your own entry, so anyone who
-can see your timesheet, such as an administrator of the account, can see it too.
+can see your timesheet, such as an administrator of the Kimai server, can see it
+too.
 
 Before reporting an absence, a machine reads the running entry, removes every
 stretch another machine saw the user in, and reports what is left that is still as
 long as the threshold. Answering **Keep** says you were working through the
 absence, so the machine that was answered writes it as a stretch of its own, at
 once; another machine already asking about the same stretch stops asking when it
-next looks at Harvest: within a minute plugged in, five on battery, and at its next
+next looks at Kimai: within a minute plugged in, five on battery, and at its next
 sync in Low Power Mode, which stops the regular checks. The same goes for any
 question another machine turns out to have seen the user during, for more than the
 two minutes a late write can account for: it is withdrawn, not narrowed to what is
-left, so no answer can trim time another machine saw worked. If Harvest cannot be reached, or the entry links to something
-else, the machine decides as it would alone. The rules are in
+left, so no answer can trim time another machine saw worked. If Kimai cannot be reached,
+or the field holds text Sheaves cannot read, the machine decides as it would
+alone. The rules are in
 [`peers.rs`](../crates/sheaves-core/src/peers.rs) and the text in
 [`board.rs`](../crates/sheaves-core/src/peers/board.rs).
 
@@ -146,7 +150,7 @@ If the timer started after the absence began, nobody has been at this Mac at any
 point while it ran — which is what a timer started on the web, a phone or the API
 looks like from here — so it is left alone.
 
-Harvest applies the same guard. Rejecting is the honest answer: clamping the trim to
+Harvest's own app applied the same guard. Rejecting is the honest answer: clamping the trim to
 the timer's start would invent a stopping point out of evidence nobody has. The one
 concession is a couple of minutes of tolerance, because a timer started with the
 mouse records its start inside the handler the click triggered, milliseconds after
