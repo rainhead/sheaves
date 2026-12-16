@@ -88,7 +88,12 @@ struct EntryRow: View {
             beginEditingNotes()
         }
         .accessibilityAction(named: "Delete", requestDelete)
-        .accessibilityAction(named: "Fix in Kimai") { fixInKimai() }
+        // Offered only where it would open something, as the menu item is.
+        .accessibilityActions {
+            if fixAddress != nil {
+                Button("Fix in Kimai", action: fixInKimai)
+            }
+        }
         .confirmationDialog(
             "Delete this time entry?",
             isPresented: $isConfirmingDelete,

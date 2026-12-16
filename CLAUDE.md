@@ -48,7 +48,7 @@ to the plugin, against a test server and a test user's token kept in a file:
 ```sh
 SHEAVES_CONTRACT_SERVER=http://127.0.0.1:8020 \
 SHEAVES_CONTRACT_TOKEN_FILE=<file holding the token> \
-  run-tests cargo test -p sheaves-core --test contract
+  cargo test -p sheaves-core --test contract
 ```
 
 They make their entries on a random day in 2001, delete them afterwards, and

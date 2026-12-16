@@ -993,7 +993,7 @@ pass against the fake and against the test Kimai:
 ```sh
 SHEAVES_CONTRACT_SERVER=http://127.0.0.1:8020 \
 SHEAVES_CONTRACT_TOKEN_FILE=<a file holding a test user's API token> \
-  run-tests cargo test -p sheaves-core --test contract
+  cargo test -p sheaves-core --test contract
 ```
 
 They make their entries on a random day in 2001, delete them afterwards, and
