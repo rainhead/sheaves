@@ -844,18 +844,19 @@ Doctrine's savepoints, so `TimesheetService`'s own transactions nest inside it):
    a new hidden field on the entry, `sheaves_changes`, which keeps the ids of
    the last 20 changes applied to it. A delete whose entry is gone counts as
    applied.
-3. **Apply it as Kimai's API would.** The controller submits `create` and
-   `update` to `TimesheetApiEditForm`, as Kimai's own `postAction` and
-   `patchAction` do, which parses times, project, activity and tags the same
-   way. It checks `denyAccessUnlessGranted('edit' | 'delete', $timesheet)`
-   itself, as Kimai's controller does with attributes; that is where the `403`
-   for an invoiced entry comes from. It dispatches
-   `TimesheetMetaDefinitionEvent` before it touches custom fields. Then it
-   saves through `TimesheetService`.
+3. **Apply it as Kimai's API would.** The controller hands each change on to
+   Kimai's own API controller as an internal request (Symfony's sub-request),
+   inside its transaction: `POST`, `PATCH` or `DELETE` on
+   `/api/timesheets`. Kimai's form then parses times, project, activity and
+   tags, and its access checks give the `403` for an invoiced entry, exactly as
+   for a request from outside. Before handing a change on, the controller sets
+   its own custom fields on the entry; a refusal rolls the transaction back,
+   so a refused change leaves no id behind (a contract test proves it against
+   the real server).
 4. **A running create switches the timer.** Before saving it, the controller
    ends each of the user's running entries that began at or before the
    create's begin, at that begin, by setting the end and calling
-   `saveTimesheet` without validation, so a hidden project or a budget can't
+   `TimesheetService::saveTimesheet`, which doesn't validate,, so a hidden project or a budget can't
    refuse the switch. (`stopTimesheet` can't be used: it always ends at the
    server's now.) If one began later, the create is saved ended at that
    entry's begin instead, and nothing else changes. Kimai's own stop of
@@ -1008,6 +1009,18 @@ A stop that keeps meeting a changed end gives up after three decisions in one
 drain and waits for the next. Until a machine has joined presence it sends an
 empty machine id; the apps join before the first sync, so only the demo and
 tests do this.
+
+**After the review of 2026-12-16.** Every answer the endpoint gives carries
+`X-Sheaves-Endpoint: 1`, refusals included. An answer without it came from
+something else, most likely Kimai's router answering 404 because the plugin
+isn't loaded; the queue keeps the change and the apps say the plugin is
+missing, where before a missing plugin would have emptied the queue. A stop
+the queue sends again and Kimai refuses (its entry's begin moved meanwhile) is
+decided again rather than dropped. A stop's search for the running entry of
+the same row now stays within the stopped entry's day. An update or stop can't
+clear an end. The fake now refuses everything the PHP refuses, and the
+contract tests cover a refusal followed by a retry, Kimai's restart and
+duplicate, and a create sent again after its entry was deleted.
 
 ### Phase 5: the apps, docs and a release (Mac, then Hostess)
 
