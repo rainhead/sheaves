@@ -842,7 +842,7 @@ Doctrine's savepoints, so `TimesheetService`'s own transactions nest inside it):
 2. **Was it applied?** A create is found by `sheaves_create_id` among all the
    user's entries, with no date window. Any other change is found by its id in
    a new hidden field on the entry, `sheaves_changes`, which keeps the ids of
-   the last 20 changes applied to it. A delete whose entry is gone counts as
+   the last 100 changes applied to it. A delete whose entry is gone counts as
    applied.
 3. **Apply it as Kimai's API would.** The controller hands each change on to
    Kimai's own API controller as an internal request (Symfony's sub-request),
@@ -924,7 +924,7 @@ the entry as it is). A delete of an entry that is gone answers `204` with `no`.
 Refusals are Kimai's own `400`, `403` and `404`.
 
 Two hidden custom fields on each entry:
-- `sheaves_changes`: a JSON array of the ids of the last 20 updates and stops
+- `sheaves_changes`: a JSON array of the ids of the last 100 updates and stops
   applied to the entry, oldest first. (A create's id is in `sheaves_create_id`.)
 - `sheaves_end`: `{"machine": "ab12", "end": "2026-12-16T18:00:00Z"}`, written
   whenever the endpoint sets an entry's end: a stop, an update that sets `end`,
@@ -1021,6 +1021,16 @@ the same row now stays within the stopped entry's day. An update or stop can't
 clear an end. The fake now refuses everything the PHP refuses, and the
 contract tests cover a refusal followed by a retry, Kimai's restart and
 duplicate, and a create sent again after its entry was deleted.
+
+**After the fifth review, the same day.** The endpoint reads an entry, and the
+running entries a switch ends, with a lock on their rows: Kimai's own writes,
+such as a stop pressed in its web pages, don't take the user's lock but do
+wait for a row's. An entry keeps its last 100 change ids. A create stopped
+offline after its start was edited is sent finished, as the user left it, so
+its arrival switches no other machine's timer. The tracker changes its runs and
+queues the matching changes under one lock, so a refresh can't drop a run in
+between. Narrower problems the reviews found outside the endpoint are in
+[#71](https://github.com/rainhead/sheaves/issues/71).
 
 ### Phase 5: the apps, docs and a release (Mac, then Hostess)
 
