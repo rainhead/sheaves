@@ -75,8 +75,7 @@ public final class TimeTracker {
     // MARK: State
 
     public var connection: Connection { snapshot.state.connection }
-    public var user: HarvestUser? { snapshot.state.user }
-    public var company: HarvestCompany? { snapshot.state.company }
+    public var account: Account? { snapshot.state.account }
     public var targets: [TimerTarget] { snapshot.state.targets }
     public var entries: [TrackedEntry] { snapshot.state.entries }
     public var recentTargets: [TimerTarget] { snapshot.state.recentTargets }
@@ -173,7 +172,7 @@ public final class TimeTracker {
         public let count: Int
 
         public var errorDescription: String? {
-            "\(count.formatted()) unsent change\(count == 1 ? " was" : "s were") made under a different Harvest account."
+            "\(count.formatted()) unsent change\(count == 1 ? " was" : "s were") made under a different Kimai account."
         }
     }
 
@@ -183,9 +182,9 @@ public final class TimeTracker {
         public var errorDescription: String? { message }
     }
 
-    /// Verifies credentials against Harvest before storing them. A connect that
+    /// Verifies credentials against the server before storing them. A connect that
     /// fails changes nothing.
-    public func connect(_ credentials: HarvestCredentials, discardingUnsentChanges: Bool = false) async throws {
+    public func connect(_ credentials: Credentials, discardingUnsentChanges: Bool = false) async throws {
         defer { refresh() }
         do {
             try await core.connect(credentials: credentials, discardingUnsentChanges: discardingUnsentChanges)

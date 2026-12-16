@@ -17,7 +17,8 @@ use crate::fake_kimai::{
     FAKE_TOKEN, FakeActivity, FakeCustomer, FakeKimai, FakeProject, FakeTimesheet,
 };
 use crate::kimai::Credentials;
-use crate::models::offset_by;
+use crate::calendar_date::CalendarDate;
+use crate::models::{offset_by, seconds_between};
 
 /// The address the demo account is signed in at. Nothing is ever sent there.
 pub const SERVER: &str = "https://demo.invalid";
@@ -87,14 +88,19 @@ pub fn server() -> Arc<FakeKimai> {
         }
     }
 
+    // Today's entries span five and a half hours before now. Early in the day
+    // they are squeezed in proportion, so they all still fall on today: the
+    // pictures, and the tests drawn from them, need today's rows.
+    let midnight = CalendarDate::of(now, &zone).start_of_day(&zone);
+    let squeeze = (seconds_between(midnight, now) / (5.5 * 3600.0)).min(1.0);
     // Hours before now that an entry began and ended.
     let entry = |project, activity, from: f64, to: Option<f64>, notes: &str| FakeTimesheet {
         id: 0,
         user,
         project,
         activity,
-        begin: offset_by(now, -from * 3600.0),
-        end: to.map(|to| offset_by(now, -to * 3600.0)),
+        begin: offset_by(now, -from * 3600.0 * squeeze),
+        end: to.map(|to| offset_by(now, -to * 3600.0 * squeeze)),
         description: notes.to_string(),
         exported: false,
         billable: true,
@@ -102,7 +108,12 @@ pub fn server() -> Arc<FakeKimai> {
         meta: Default::default(),
     };
     // Last month's work on the store, which spends most of its budget.
-    fake.insert(entry(101, 201, 960.0, Some(960.0 - 38.93), "Product pages"));
+    let last_month = offset_by(midnight, -30.0 * 24.0 * 3600.0);
+    fake.insert(FakeTimesheet {
+        begin: last_month,
+        end: Some(offset_by(last_month, 38.93 * 3600.0)),
+        ..entry(101, 201, 0.0, Some(0.0), "Product pages")
+    });
     fake.insert(entry(
         103,
         233,
@@ -142,7 +153,12 @@ mod tests {
 
         let state = tracker.state();
         assert_eq!(state.connection, Connection::Online);
-        assert!(state.running_entry().is_some());
+        assert_eq!(state.entries.len(), 2);
+        assert_eq!(
+            state.running_entry().and_then(|row| row.notes.as_deref()),
+            Some("Checkout flow")
+        );
+        assert_eq!(state.running_entry().unwrap().runs.len(), 2);
         assert_eq!(state.ordered_projects().len(), 3);
         assert!(state.budgets.values().any(|budget| budget.is_over_budget()));
         assert!(

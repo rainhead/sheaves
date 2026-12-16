@@ -24,7 +24,7 @@ struct KeychainStoreTests {
     func roundTrip() throws {
         let store = makeStore()
         defer { try? store.delete() }
-        let credentials = HarvestCredentials(accountID: "12345", token: "sekrit")
+        let credentials = Credentials(server: "https://kimai.example", token: "sekrit")
 
         try store.write(login: Login(credentials: credentials, userId: 7))
 
@@ -38,19 +38,19 @@ struct KeychainStoreTests {
         let store = makeStore()
         defer { try? store.delete() }
 
-        try store.write(login: Login(credentials: HarvestCredentials(accountID: "1", token: "old"), userId: 1))
-        try store.write(login: Login(credentials: HarvestCredentials(accountID: "2", token: "new"), userId: 2))
+        try store.write(login: Login(credentials: Credentials(server: "https://one.example", token: "old"), userId: 1))
+        try store.write(login: Login(credentials: Credentials(server: "https://two.example", token: "new"), userId: 2))
 
         let stored = try store.read()
         #expect(stored?.credentials.token == "new")
-        #expect(stored?.credentials.accountID == "2")
+        #expect(stored?.credentials.server == "https://two.example")
         #expect(stored?.userId == 2)
     }
 
     @Test("deletes, and deleting twice is not an error")
     func deletes() throws {
         let store = makeStore()
-        try store.write(login: Login(credentials: HarvestCredentials(accountID: "1", token: "t"), userId: nil))
+        try store.write(login: Login(credentials: Credentials(server: "https://one.example", token: "t"), userId: nil))
 
         try store.delete()
         try store.delete()
@@ -58,13 +58,17 @@ struct KeychainStoreTests {
         #expect(try store.read() == nil)
     }
 
-    /// The switch to the Rust core must not sign anybody out: the item the Swift
-    /// core saved, keyed `accountID` and `token`, still reads.
-    @Test("reads a token saved before the Rust core")
-    func readsTheSwiftCoresItem() throws {
+    /// The Harvest era's login names Harvest ids. Read as a Kimai login, it would
+    /// send its token to no server at all, so it must stay out of sight.
+    @Test("does not read the Harvest login")
+    func ignoresTheHarvestLogin() throws {
         let service = "com.rainhead.Sheaves.tests.\(UUID().uuidString)"
         let store = KeychainStore(service: service)
-        defer { try? store.delete() }
+        let harvest = KeychainStore(service: service, account: "harvest-credentials")
+        defer {
+            try? store.delete()
+            try? harvest.delete()
+        }
         let saved = Data(#"{"accountID":"12345","token":"sekrit"}"#.utf8)
         let status = SecItemAdd([
             kSecClass as String: kSecClassGenericPassword,
@@ -74,9 +78,7 @@ struct KeychainStoreTests {
         ] as CFDictionary, nil)
         try #require(status == errSecSuccess)
 
-        #expect(try store.read() == Login(
-            credentials: HarvestCredentials(accountID: "12345", token: "sekrit"), userId: nil
-        ))
+        #expect(try store.read() == nil)
     }
 
     @Test("explains a keychain failure in words")

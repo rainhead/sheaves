@@ -39,7 +39,7 @@ enum DocumentationImages {
             try await write(
                 EntryRow(
                     entry: tracker.entries.first { $0.isRunning } ?? tracker.entries[0],
-                    format: HoursFormat(company: tracker.company),
+                    format: HoursFormat(account: tracker.account),
                     isEditingNotes: .constant(false),
                     isEditingHours: .constant(true),
                     isConfirmingResume: .constant(false),

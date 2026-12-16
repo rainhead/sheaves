@@ -20,7 +20,7 @@ struct ProjectList: View {
     var maxVisible: Int = 6
     var onStart: (TimerTarget) -> Void
 
-    private var format: HoursFormat { HoursFormat(company: tracker.company) }
+    private var format: HoursFormat { HoursFormat(account: tracker.account) }
 
     var body: some View {
         if projects.isEmpty {

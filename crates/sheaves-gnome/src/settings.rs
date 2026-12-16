@@ -1,12 +1,12 @@
-//! Settings: the Harvest connection, starting at login, and which core this is.
+//! Settings: the Kimai connection, starting at login, and which core this is.
 
 use std::rc::Rc;
 use std::sync::Arc;
 
 use adw::prelude::*;
 use gtk::glib;
-use sheaves_core::client::Credentials;
 use sheaves_core::ffi::{ConnectFailure, Tracker, TrackerSnapshot};
+use sheaves_core::kimai::Credentials;
 use sheaves_core::tracker::Connection;
 
 use crate::autostart;
@@ -16,7 +16,7 @@ pub fn present(parent: &adw::ApplicationWindow, tracker: Arc<Tracker>, snapshot:
     let dialog = adw::PreferencesDialog::new();
     dialog.set_title("Settings");
     let page = adw::PreferencesPage::new();
-    page.add(&harvest_group(&dialog, tracker, snapshot));
+    page.add(&server_group(&dialog, tracker, snapshot));
     page.add(&shortcut_group());
     page.add(&startup_group());
     page.add(&about_group());
@@ -24,28 +24,31 @@ pub fn present(parent: &adw::ApplicationWindow, tracker: Arc<Tracker>, snapshot:
     dialog.present(Some(parent));
 }
 
-fn harvest_group(
+fn server_group(
     dialog: &adw::PreferencesDialog,
     tracker: Arc<Tracker>,
     snapshot: &TrackerSnapshot,
 ) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::new();
-    group.set_title("Harvest");
+    group.set_title("Kimai");
     let state = &snapshot.state;
 
     if state.connection != Connection::NeedsCredentials {
-        let account = adw::ActionRow::builder().title("Account").build();
+        let account = adw::ActionRow::builder().title("Server").build();
         account.add_suffix(&dim(state
-            .company
+            .account
             .as_ref()
-            .map_or("—", |c| c.name.as_str())));
+            .map_or("—", |account| account.server.as_str())));
         let user = adw::ActionRow::builder().title("Signed in as").build();
-        user.add_suffix(&dim(&state
-            .user
+        user.add_suffix(&dim(state
+            .account
             .as_ref()
-            .map_or("—".to_string(), |u| u.name())));
+            .map_or("—", |account| account.name.as_str())));
         let projects = adw::ActionRow::builder().title("Projects").build();
-        projects.add_suffix(&dim(&format!("{} task assignments", state.targets.len())));
+        projects.add_suffix(&dim(&format!(
+            "{} project and activity pairs",
+            state.targets.len()
+        )));
         group.add(&account);
         group.add(&user);
         group.add(&projects);
@@ -61,10 +64,10 @@ fn harvest_group(
             // it stood open would otherwise go unmentioned.
             let pending = tracker_now.snapshot().state.pending_count;
             let confirm = adw::AlertDialog::new(
-                Some("Disconnect from Harvest?"),
+                Some("Disconnect from Kimai?"),
                 Some(&if pending > 0 {
                     format!(
-                        "{pending} change{} not reached Harvest yet and will be discarded along with the token.",
+                        "{pending} change{} not reached the server yet and will be discarded along with the token.",
                         if pending == 1 { " has" } else { "s have" },
                     )
                 } else {
@@ -88,12 +91,10 @@ fn harvest_group(
     }
 
     group.set_description(Some(
-        "Create a personal access token at id.getharvest.com/developers. The page shows the token and the account IDs it can reach. Sheaves stores the token in your keyring and sends it only to api.harvestapp.com.",
+        "Create an API token in Kimai, under your profile’s API settings. Sheaves stores the token in your keyring and sends it only to the server named here.",
     ));
-    let account = adw::EntryRow::builder().title("Account ID").build();
-    let token = adw::PasswordEntryRow::builder()
-        .title("Personal Access Token")
-        .build();
+    let account = adw::EntryRow::builder().title("Server").build();
+    let token = adw::PasswordEntryRow::builder().title("API Token").build();
     let error = gtk::Label::new(None);
     error.add_css_class("error");
     error.set_wrap(true);
@@ -106,15 +107,11 @@ fn harvest_group(
     group.add(&account);
     group.add(&token);
     group.add(&error);
-    let create =
-        gtk::LinkButton::with_label("https://id.getharvest.com/developers", "Create a token…");
-    create.set_halign(gtk::Align::Start);
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     buttons.set_margin_top(12);
     connect.set_margin_top(0);
     connect.set_hexpand(true);
     connect.set_halign(gtk::Align::End);
-    buttons.append(&create);
     buttons.append(&connect);
     group.add(&buttons);
 
@@ -140,7 +137,7 @@ fn harvest_group(
                         let ask = adw::AlertDialog::new(
                             Some("Discard changes made under another account?"),
                             Some(&format!(
-                                "{count} change{} not reached Harvest yet, and {} made under a different account or user than this token belongs to. To send {}, cancel and connect with a token for that account instead.",
+                                "{count} change{} not reached the server yet, and {} made on another server or by another user than this token belongs to. To send {}, cancel and connect with a token for that server and user instead.",
                                 if count == 1 { " has" } else { "s have" },
                                 if count == 1 { "was" } else { "were" },
                                 if count == 1 { "it" } else { "them" },

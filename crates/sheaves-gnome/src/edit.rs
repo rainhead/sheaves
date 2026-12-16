@@ -396,6 +396,9 @@ mod tests {
             is_billable: true,
             is_pending: false,
             updated_at: at,
+            runs: vec![EntryId::Server(1)],
+            overlaps: false,
+            ran_over_a_day: false,
         }
     }
 

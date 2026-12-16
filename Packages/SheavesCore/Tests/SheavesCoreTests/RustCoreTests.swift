@@ -28,12 +28,8 @@ struct RustCoreTests {
         #expect(tracker.budgets.values.contains { $0.isOverBudget })
     }
 
-    /// The wrapper reaches the core with the entry and the target it was given.
-    /// The demo account keeps no changes, so the refetch that follows the move puts
-    /// the entry back where it was; what the move leaves behind is the target at
-    /// the head of the recent ones. A start leaves the same, so this cannot tell
-    /// the two apart: that the move queues an update carrying the new project and
-    /// task is the core's test, in `tracker/tests.rs`.
+    /// The wrapper reaches the core with the entry and the target it was given:
+    /// the row keeps its id, time and notes, on the new project and task.
     @Test("moves an entry to another project and task")
     @MainActor
     func retarget() async throws {
@@ -48,6 +44,7 @@ struct RustCoreTests {
 
         #expect(tracker.recentTargets.first == target)
         let moved = try #require(tracker.entries.first { $0.id == entry.id })
+        #expect(moved.target == target)
         #expect(moved.bankedHours == entry.bankedHours)
         #expect(moved.notes == entry.notes)
     }
