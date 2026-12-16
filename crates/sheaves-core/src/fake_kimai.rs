@@ -639,9 +639,10 @@ impl FakeKimai {
 
     /// The Sheaves plugin's `POST /api/sheaves/changes`
     /// (`deploy/kimai/plugins/SheavesBundle/Controller/ChangesController.php`):
-    /// a change applied at most once, by its id. Only a create so far. The whole
-    /// of it runs under the state's lock, as the plugin's runs under a lock on
-    /// the user's row.
+    /// a create, update, stop or delete applied at most once, by its id. The
+    /// whole of it runs under the state's lock, as the plugin's runs under a lock
+    /// on the user's row. A refused change leaves nothing behind, as the plugin's
+    /// transaction rolls back: not the tag it made, nor the timer it ended.
     fn change(&self, state: &mut FakeState, user: &FakeUser, call: &FakeCall) -> Response {
         let Some(id) = call.body["id"].as_str().filter(|id| is_uuid(id)) else {
             return reply(
@@ -650,15 +651,44 @@ impl FakeKimai {
             );
         };
         let id = id.to_lowercase();
-        let Some(fields) = call.body.get("create").filter(|fields| fields.is_object()) else {
+        let machine = call.body["machine"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let object = |name: &str| call.body.get(name).filter(|fields| fields.is_object());
+        let before = (state.timesheets.clone(), state.tags.clone());
+        let response = if let Some(fields) = object("create") {
+            self.change_create(state, user, call, &id, &machine, fields.clone())
+        } else if let Some(fields) = object("update") {
+            self.change_update(state, user, call, &id, &machine, fields)
+        } else if let Some(fields) = object("stop") {
+            self.change_stop(state, user, call, &id, &machine, fields)
+        } else if let Some(fields) = object("delete") {
+            self.change_delete(state, user, fields)
+        } else {
             return reply(400, json!({"code": 400, "message": "Unknown change"}));
         };
+        if !(200..300).contains(&response.status) {
+            (state.timesheets, state.tags) = before;
+        }
+        response
+    }
+
+    fn change_create(
+        &self,
+        state: &mut FakeState,
+        user: &FakeUser,
+        call: &FakeCall,
+        id: &str,
+        machine: &str,
+        mut fields: Value,
+    ) -> Response {
         let zone = Self::zone_of(user);
         let existing = state
             .timesheets
             .values()
             .filter(|timesheet| timesheet.user == user.id)
-            .find(|timesheet| timesheet.meta.get(fields::CREATE_ID) == Some(&id))
+            .find(|timesheet| timesheet.meta.get(fields::CREATE_ID).map(String::as_str) == Some(id))
             .cloned();
         if let Some(existing) = existing {
             return applied(
@@ -666,10 +696,6 @@ impl FakeKimai {
                 "no",
             );
         }
-        // A refused change leaves nothing behind, as the plugin's transaction rolls
-        // back: not the tag it made, nor the timer it ended.
-        let before = (state.timesheets.clone(), state.tags.clone());
-        let mut fields = fields.clone();
         let begin = fields["begin"].as_str().and_then(|text| parse(text, user));
         if let Some(begin) = begin.map(truncate)
             && fields["end"].is_null()
@@ -691,7 +717,7 @@ impl FakeKimai {
             for other in running.iter().filter(|other| other.begin <= begin) {
                 let ended = state.timesheets.get_mut(&other.id).expect("listed above");
                 ended.end = Some(begin);
-                ended.meta.remove(fields::PRESENCE);
+                record_end(ended, machine, begin);
             }
             if let Some(later) = later {
                 fields["end"] = json!(later.to_string());
@@ -705,14 +731,195 @@ impl FakeKimai {
         }
         let inner = FakeCall {
             body: fields,
-            create_id: Some(id),
+            create_id: Some(id.to_string()),
             ..call.clone()
         };
         let response = self.create(state, user, &inner);
-        if !(200..300).contains(&response.status) {
-            (state.timesheets, state.tags) = before;
+        if (200..300).contains(&response.status) {
+            // The entry the create made: written with an end, sent or chosen
+            // because a later timer won, it records who set it.
+            let made = state
+                .timesheets
+                .values_mut()
+                .find(|timesheet| {
+                    timesheet.user == user.id
+                        && timesheet.meta.get(fields::CREATE_ID).map(String::as_str) == Some(id)
+                })
+                .expect("a create that succeeded made its entry");
+            if let Some(end) = made.end {
+                record_end(made, machine, end);
+            }
+            let made = made.clone();
+            return applied(
+                reply(200, self.timesheet_json(state, &made, &zone, false)),
+                "yes",
+            );
         }
-        applied(response, "yes")
+        response
+    }
+
+    /// The entry a change names, or the response that refuses it: 404 for one
+    /// that doesn't exist, 403 for another user's.
+    fn entry_named(
+        &self,
+        state: &FakeState,
+        user: &FakeUser,
+        fields: &Value,
+    ) -> Result<FakeTimesheet, Response> {
+        match fields["timesheet"].as_i64() {
+            Some(id) => self.own(state, user, &id.to_string()),
+            None => Err(reply(
+                400,
+                json!({"code": 400, "message": "A change needs a timesheet."}),
+            )),
+        }
+    }
+
+    /// The entry as the endpoint answers for a change that was applied before.
+    fn already_applied(
+        &self,
+        state: &FakeState,
+        user: &FakeUser,
+        entry: &FakeTimesheet,
+    ) -> Response {
+        let zone = Self::zone_of(user);
+        applied(
+            reply(200, self.timesheet_json(state, entry, &zone, false)),
+            "no",
+        )
+    }
+
+    /// Applies `body` to the entry through the same path as `PATCH`, then records
+    /// the change id on it and, when `body` sets an end, who set it.
+    fn apply_to_entry(
+        &self,
+        state: &mut FakeState,
+        user: &FakeUser,
+        entry: &FakeTimesheet,
+        body: Value,
+        id: &str,
+        machine: &str,
+    ) -> Response {
+        let inner = FakeCall {
+            method: Method::Patch,
+            path: String::new(),
+            query: Vec::new(),
+            body: body.clone(),
+            create_id: None,
+        };
+        let response = self.update(state, user, &entry.id.to_string(), &inner);
+        if response.status != 200 {
+            return response;
+        }
+        let changed = state.timesheets.get_mut(&entry.id).expect("just updated");
+        if let Some(end) = body["end"].as_str().and_then(|text| parse(text, user)) {
+            record_end(changed, machine, truncate(end));
+        }
+        remember_change(changed, id);
+        let changed = changed.clone();
+        let zone = Self::zone_of(user);
+        applied(
+            reply(200, self.timesheet_json(state, &changed, &zone, false)),
+            "yes",
+        )
+    }
+
+    fn change_update(
+        &self,
+        state: &mut FakeState,
+        user: &FakeUser,
+        _call: &FakeCall,
+        id: &str,
+        machine: &str,
+        fields: &Value,
+    ) -> Response {
+        let entry = match self.entry_named(state, user, fields) {
+            Ok(entry) => entry,
+            Err(response) => return response,
+        };
+        if has_change(&entry, id) {
+            return self.already_applied(state, user, &entry);
+        }
+        self.apply_to_entry(state, user, &entry, fields.clone(), id, machine)
+    }
+
+    fn change_stop(
+        &self,
+        state: &mut FakeState,
+        user: &FakeUser,
+        _call: &FakeCall,
+        id: &str,
+        machine: &str,
+        fields: &Value,
+    ) -> Response {
+        let entry = match self.entry_named(state, user, fields) {
+            Ok(entry) => entry,
+            Err(response) => return response,
+        };
+        if has_change(&entry, id) {
+            return self.already_applied(state, user, &entry);
+        }
+        if entry.exported {
+            return reply(403, json!({"code": 403, "message": "Forbidden"}));
+        }
+        // The stop was decided from an entry ending at `endWas` (null: running).
+        // Instants are compared, not text.
+        let end_was = match &fields["endWas"] {
+            Value::Null => None,
+            value => match value.as_str().and_then(|text| parse(text, user)) {
+                Some(time) => Some(truncate(time)),
+                None => {
+                    return validation_failed(serde_json::Map::from_iter([(
+                        "endWas".to_string(),
+                        json!({"errors": ["This value is not valid."]}),
+                    )]));
+                }
+            },
+        };
+        if entry.end != end_was {
+            let zone = Self::zone_of(user);
+            return applied(
+                reply(200, self.timesheet_json(state, &entry, &zone, false)),
+                "conflict",
+            );
+        }
+        self.apply_to_entry(
+            state,
+            user,
+            &entry,
+            json!({"end": fields["end"]}),
+            id,
+            machine,
+        )
+    }
+
+    fn change_delete(&self, state: &mut FakeState, user: &FakeUser, fields: &Value) -> Response {
+        // An entry that is gone counts as deleted already.
+        let gone = fields["timesheet"]
+            .as_i64()
+            .is_some_and(|id| !state.timesheets.contains_key(&id));
+        let no_content = |applied_text: &str| {
+            applied(
+                Response {
+                    status: 204,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                },
+                applied_text,
+            )
+        };
+        if gone {
+            return no_content("no");
+        }
+        let entry = match self.entry_named(state, user, fields) {
+            Ok(entry) => entry,
+            Err(response) => return response,
+        };
+        if entry.exported {
+            return reply(403, json!({"code": 403, "message": "Forbidden"}));
+        }
+        state.timesheets.remove(&entry.id);
+        no_content("yes")
     }
 
     fn create(&self, state: &mut FakeState, user: &FakeUser, call: &FakeCall) -> Response {
@@ -924,10 +1131,16 @@ impl FakeKimai {
             .map(|end| end.as_second() - timesheet.begin.as_second())
             .unwrap_or(0);
         let rate = project.map_or(0.0, |project| project.hourly_rate) * duration as f64 / 3600.0;
-        let meta: Vec<Value> = [fields::PRESENCE, fields::HARVEST_ID, fields::CREATE_ID]
-            .iter()
-            .map(|name| json!({"name": name, "value": timesheet.meta.get(*name)}))
-            .collect();
+        let meta: Vec<Value> = [
+            fields::PRESENCE,
+            fields::HARVEST_ID,
+            fields::CREATE_ID,
+            fields::CHANGES,
+            fields::END,
+        ]
+        .iter()
+        .map(|name| json!({"name": name, "value": timesheet.meta.get(*name)}))
+        .collect();
         json!({
             "id": timesheet.id,
             "begin": local(timesheet.begin, zone),
@@ -964,6 +1177,40 @@ impl Transport for FakeKimai {
         }
         self.answer(&request)
     }
+}
+
+/// Records on `entry` that `machine` set its end to `end`, and clears what the
+/// machines shared about the timer, which a finished entry no longer has.
+fn record_end(entry: &mut FakeTimesheet, machine: &str, end: Timestamp) {
+    entry.meta.insert(
+        fields::END.to_string(),
+        json!({"machine": machine, "end": end.to_string()}).to_string(),
+    );
+    entry.meta.remove(fields::PRESENCE);
+}
+
+/// The ids of the changes applied to `entry`, oldest first.
+fn changes_of(entry: &FakeTimesheet) -> Vec<String> {
+    entry
+        .meta
+        .get(fields::CHANGES)
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default()
+}
+
+fn has_change(entry: &FakeTimesheet, id: &str) -> bool {
+    changes_of(entry).iter().any(|known| known == id)
+}
+
+/// Adds `id` to the last 20 changes kept on `entry`.
+fn remember_change(entry: &mut FakeTimesheet, id: &str) {
+    let mut ids = changes_of(entry);
+    ids.push(id.to_string());
+    let excess = ids.len().saturating_sub(20);
+    ids.drain(..excess);
+    entry
+        .meta
+        .insert(fields::CHANGES.to_string(), json!(ids).to_string());
 }
 
 /// Marks a successful answer of the changes endpoint with whether the change

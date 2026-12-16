@@ -6,9 +6,14 @@ use std::sync::Arc;
 
 use super::*;
 use crate::fake_kimai::{FakeKimai, FaultKind};
-use crate::kimai::Credentials;
+use crate::kimai::{Change, Credentials, Outcome, fields};
 use crate::test_support::fixture::{self, at, website_design, website_development};
 use crate::transport::{Method, Transport};
+
+/// The machine id the queue under test sends with its changes.
+const MACHINE: &str = "mac1";
+/// Another machine, whose changes the tests make through the server directly.
+const OTHER_MACHINE: &str = "hos1";
 
 struct Harness {
     fake: Arc<FakeKimai>,
@@ -39,7 +44,7 @@ impl Harness {
     }
 
     async fn drain(&self) -> DrainReport {
-        self.queue.drain(&self.client).await
+        self.queue.drain(&self.client, MACHINE).await
     }
 
     fn insert(&self, target: &TimerTarget, begin: Timestamp, end: Option<Timestamp>) -> i64 {
@@ -286,7 +291,6 @@ mod creates {
     /// whose reply was lost. The retry adopts it, and the user's stop made at a
     /// later time must not be taken for another machine's: it would end the other
     /// machine's timer, which is in the same row.
-    #[ignore = "bug: a retry that the server answers with an end it chose itself (`X-Sheaves-Applied: no`, end differs from the one sent) is not remembered as the queue's own, so the stop ends the other machine's timer; waits for `sheaves_end` in the plan's later phases"]
     #[tokio::test]
     async fn a_stop_after_an_adopted_ended_create_leaves_the_other_timer_running() {
         let harness = Harness::new();
@@ -465,19 +469,18 @@ mod stops {
             id: EntryId::Server(id),
             stopped_at: at(45.0),
         });
-        harness.fake.fault(
-            Method::Patch,
-            &format!("timesheets/{id}"),
-            FaultKind::LoseReply,
-            1,
-        );
+        harness
+            .fake
+            .fault(Method::Post, "sheaves/changes", FaultKind::LoseReply, 1);
         harness.drain().await;
         harness.fake.forget_calls();
 
         harness.drain().await;
 
+        // The retry repeats the stop it decided, and the server, which had
+        // applied it, answers that it did so before.
         assert!(harness.queue.is_empty());
-        assert!(harness.fake.writes().is_empty());
+        assert_eq!(harness.fake.writes().len(), 1);
         assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(45.0)));
     }
 
@@ -493,12 +496,9 @@ mod stops {
             id: EntryId::Server(id),
             stopped_at: at(45.0),
         });
-        harness.fake.fault(
-            Method::Patch,
-            &format!("timesheets/{id}"),
-            FaultKind::LoseReply,
-            1,
-        );
+        harness
+            .fake
+            .fault(Method::Post, "sheaves/changes", FaultKind::LoseReply, 1);
         harness.drain().await;
         let resumed = harness.insert(&website_development(), at(46.0), None);
 
@@ -545,12 +545,9 @@ mod stops {
             id: EntryId::Local(local),
             stopped_at: at(20.0),
         });
-        harness.fake.fault(
-            Method::Patch,
-            &format!("timesheets/{id}"),
-            FaultKind::Refuse(401),
-            1,
-        );
+        harness
+            .fake
+            .fault(Method::Post, "sheaves/changes", FaultKind::Refuse(401), 1);
         harness.drain().await;
         assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(30.0)));
 
@@ -573,12 +570,9 @@ mod stops {
             id: EntryId::Server(first),
             stopped_at: at(60.0),
         });
-        harness.fake.fault(
-            Method::Patch,
-            &format!("timesheets/{second}"),
-            FaultKind::LoseReply,
-            1,
-        );
+        harness
+            .fake
+            .fault(Method::Post, "sheaves/changes", FaultKind::LoseReply, 1);
         harness.drain().await;
         assert_eq!(harness.fake.timesheet(second).unwrap().end, Some(at(60.0)));
         let resumed = harness.insert(&website_development(), at(61.0), None);
@@ -655,12 +649,9 @@ mod stops {
             id: EntryId::Server(id),
             stopped_at: crate::models::offset_by(at(45.0), 0.4),
         });
-        harness.fake.fault(
-            Method::Patch,
-            &format!("timesheets/{id}"),
-            FaultKind::LoseReply,
-            1,
-        );
+        harness
+            .fake
+            .fault(Method::Post, "sheaves/changes", FaultKind::LoseReply, 1);
         harness.drain().await;
         assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(45.0)));
         let resumed = harness.insert(&website_development(), at(46.0), None);
@@ -958,5 +949,334 @@ mod owners {
 
         harness.queue.claim(owner(fixture::SERVER, 3));
         assert!(harness.queue.is_empty());
+    }
+}
+
+/// Stops, updates and deletes go through the changes endpoint under one change
+/// id, and the server remembers it, so a retry after a lost reply changes
+/// nothing more.
+mod once {
+    use super::*;
+    use crate::fake_kimai::FakeCall;
+
+    /// The stops the server was sent, oldest first.
+    fn stops_sent(harness: &Harness) -> Vec<FakeCall> {
+        harness
+            .fake
+            .writes()
+            .into_iter()
+            .filter(|call| {
+                call.is(Method::Post, "sheaves/changes") && call.body.get("stop").is_some()
+            })
+            .collect()
+    }
+
+    fn sent_with(harness: &Harness, kind: &str) -> Vec<FakeCall> {
+        harness
+            .fake
+            .writes()
+            .into_iter()
+            .filter(|call| {
+                call.is(Method::Post, "sheaves/changes") && call.body.get(kind).is_some()
+            })
+            .collect()
+    }
+
+    /// The user stopped the timer and the answer was lost. The retry sends the
+    /// stop it decided the first time, under the same change id, and the entry
+    /// ends once, where the user stopped it.
+    #[tokio::test]
+    async fn a_stop_retried_after_a_lost_reply_sends_the_same_change_id() {
+        let harness = Harness::new();
+        let id = harness.insert(&website_development(), at(0.0), None);
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Server(id),
+            stopped_at: at(45.0),
+        });
+        harness
+            .fake
+            .fault(Method::Post, "sheaves/changes", FaultKind::LoseReply, 1);
+        let first = harness.drain().await;
+        assert!(first.stopped_with.is_some());
+        assert_eq!(harness.queue.count(), 1);
+
+        harness.drain().await;
+
+        let sent = stops_sent(&harness);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].body["id"], sent[1].body["id"]);
+        assert_eq!(sent[0].body["stop"], sent[1].body["stop"]);
+        assert!(harness.queue.is_empty());
+        let entry = harness.fake.timesheet(id).unwrap();
+        assert_eq!(entry.end, Some(at(45.0)));
+        // The retry did not read the entry again to decide: it only repeated.
+        assert_eq!(
+            harness
+                .fake
+                .calls()
+                .iter()
+                .filter(|call| call.is(Method::Get, &format!("timesheets/{id}")))
+                .count(),
+            1
+        );
+    }
+
+    /// The Mac read the entry running and decided to end it at 10:00, and lost
+    /// the connection. Hostess then stopped it at 11:00. The Mac's retry is told
+    /// the end changed, reads the entry again and finds an end it did not write.
+    /// The 11:00 end stands.
+    #[tokio::test]
+    async fn a_stop_whose_entry_was_ended_meanwhile_decides_again_and_respects_the_other_stop() {
+        let harness = Harness::new();
+        let id = harness.insert(&website_development(), at(0.0), None);
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Server(id),
+            stopped_at: at(600.0),
+        });
+        harness
+            .fake
+            .fault(Method::Post, "sheaves/changes", FaultKind::Unreachable, 1);
+        harness.drain().await;
+        assert!(harness.fake.timesheet(id).unwrap().is_running());
+        // Hostess stops it at 11:00 through the endpoint.
+        let (_, outcome) = harness
+            .client
+            .apply_change(
+                Uuid::new_v4(),
+                OTHER_MACHINE,
+                &Change::Stop {
+                    timesheet: id,
+                    end: at(660.0),
+                    end_was: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Now);
+
+        harness.drain().await;
+
+        assert!(harness.queue.is_empty());
+        assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(660.0)));
+        let sent = stops_sent(&harness);
+        // The other machine's, the Mac's refused one (never reached), and the Mac's
+        // retry, which the server answered with a conflict and which was not
+        // followed by another stop.
+        assert_eq!(sent.len(), 3);
+    }
+
+    /// An end another machine set through the server is not this machine's, so a
+    /// stop made earlier does not move it earlier.
+    #[tokio::test]
+    async fn an_end_written_by_another_machine_is_not_moved_earlier() {
+        let harness = Harness::new();
+        let id = harness.insert(&website_development(), at(0.0), None);
+        harness
+            .client
+            .apply_change(
+                Uuid::new_v4(),
+                OTHER_MACHINE,
+                &Change::Stop {
+                    timesheet: id,
+                    end: at(60.0),
+                    end_was: None,
+                },
+            )
+            .await
+            .unwrap();
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Server(id),
+            stopped_at: at(30.0),
+        });
+
+        harness.drain().await;
+
+        assert!(harness.queue.is_empty());
+        assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(60.0)));
+        assert!(stops_sent(&harness).len() == 1, "only the other machine's");
+    }
+
+    /// An end this machine set earlier (the server recorded its id) is the
+    /// queue's own, so an earlier stop moves it.
+    #[tokio::test]
+    async fn an_end_written_by_this_machine_is_moved_earlier() {
+        let harness = Harness::new();
+        let id = harness.insert(&website_development(), at(0.0), None);
+        harness
+            .client
+            .apply_change(
+                Uuid::new_v4(),
+                MACHINE,
+                &Change::Stop {
+                    timesheet: id,
+                    end: at(60.0),
+                    end_was: None,
+                },
+            )
+            .await
+            .unwrap();
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Server(id),
+            stopped_at: at(30.0),
+        });
+
+        harness.drain().await;
+
+        assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(30.0)));
+    }
+
+    /// Another client that ends the entry just after each read of it, and reopens
+    /// it just after each stop the server turned away, so that every stop the
+    /// queue decides finds the entry changed.
+    struct Meddler {
+        fake: Arc<FakeKimai>,
+        id: i64,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for Meddler {
+        async fn send(
+            &self,
+            request: crate::transport::Request,
+        ) -> Result<crate::transport::Response, ServerError> {
+            let is_read = request.method == Method::Get
+                && request
+                    .url
+                    .path()
+                    .ends_with(&format!("timesheets/{}", self.id));
+            let response = self.fake.send(request).await?;
+            if is_read {
+                self.fake.edit(self.id, |entry| entry.end = Some(at(500.0)));
+            } else if response.header(crate::kimai::APPLIED_HEADER) == Some("conflict") {
+                self.fake.edit(self.id, |entry| entry.end = None);
+            }
+            Ok(response)
+        }
+    }
+
+    /// An entry whose end keeps changing under the stop is not stopped forever in
+    /// one drain: after three decisions the stop waits for the next drain.
+    #[tokio::test]
+    async fn a_stop_that_keeps_conflicting_waits_for_the_next_drain() {
+        let harness = Harness::new();
+        let id = harness.insert(&website_development(), at(0.0), None);
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Server(id),
+            stopped_at: at(45.0),
+        });
+        let meddler: Arc<dyn Transport> = Arc::new(Meddler {
+            fake: harness.fake.clone(),
+            id,
+        });
+        let client = KimaiClient::new(Some(fixture::credentials()), meddler, 0.0);
+
+        let report = harness.queue.drain(&client, MACHINE).await;
+        assert!(report.stopped_with.is_some());
+        assert_eq!(harness.queue.count(), 1);
+        assert_eq!(stops_sent(&harness).len(), MAX_DECISIONS);
+    }
+
+    /// An update whose answer was lost is sent again under the same change id,
+    /// and applies once: another client's change made between is not undone.
+    #[tokio::test]
+    async fn an_update_retried_after_a_lost_reply_applies_once() {
+        let harness = Harness::new();
+        let id = harness.insert(&website_development(), at(0.0), Some(at(60.0)));
+        harness.queue.enqueue(Mutation::Update {
+            id: EntryId::Server(id),
+            notes: Some("Checkout".to_string()),
+            target: None,
+            begin: None,
+            end: None,
+        });
+        harness
+            .fake
+            .fault(Method::Post, "sheaves/changes", FaultKind::LoseReply, 1);
+        harness.drain().await;
+        harness.fake.edit(id, |entry| {
+            entry.description = "Edited elsewhere".to_string()
+        });
+
+        harness.drain().await;
+
+        assert!(harness.queue.is_empty());
+        let sent = sent_with(&harness, "update");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].body["id"], sent[1].body["id"]);
+        assert_eq!(
+            harness.fake.timesheet(id).unwrap().description,
+            "Edited elsewhere"
+        );
+    }
+
+    /// A queued update that sets an end is a single request, and the server
+    /// records this machine as the one that set it.
+    #[tokio::test]
+    async fn an_update_that_sets_an_end_records_this_machine() {
+        let harness = Harness::new();
+        let id = harness.insert(&website_development(), at(0.0), None);
+        harness.queue.enqueue(Mutation::Update {
+            id: EntryId::Server(id),
+            notes: None,
+            target: None,
+            begin: None,
+            end: Some(at(60.0)),
+        });
+
+        harness.drain().await;
+
+        assert_eq!(harness.fake.writes().len(), 1);
+        let entry = harness.fake.timesheet(id).unwrap();
+        assert_eq!(entry.end, Some(at(60.0)));
+        let written: serde_json::Value =
+            serde_json::from_str(entry.meta(fields::END).unwrap()).unwrap();
+        assert_eq!(written["machine"], MACHINE);
+    }
+
+    /// A delete whose reply was lost, sent again, finds the entry gone and is
+    /// done.
+    #[tokio::test]
+    async fn a_delete_retried_after_a_lost_reply_is_done() {
+        let harness = Harness::new();
+        let id = harness.insert(&website_development(), at(0.0), Some(at(60.0)));
+        harness.queue.enqueue(Mutation::Delete {
+            id: EntryId::Server(id),
+        });
+        harness
+            .fake
+            .fault(Method::Post, "sheaves/changes", FaultKind::LoseReply, 1);
+        harness.drain().await;
+        assert!(harness.fake.timesheet(id).is_none());
+
+        let report = harness.drain().await;
+
+        assert!(report.discarded.is_empty());
+        assert!(harness.queue.is_empty());
+    }
+
+    /// A queue file written before stops were conditional has fields that no
+    /// longer exist. It must still load.
+    #[test]
+    fn an_old_queue_file_still_loads() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("queue.json");
+        let id = Uuid::new_v4();
+        let old = serde_json::json!({
+            "pending": [{
+                "id": id,
+                "mutation": {"kind": "delete", "id": {"server": 7}},
+                "attempted_at": null,
+                "sent_to": 7,
+                "sent_end": "2026-12-15T17:00:00Z",
+            }],
+            "resolved": [],
+            "written_ends": [{"server_id": 7, "end": "2026-12-15T17:00:00Z"}],
+            "owner": null,
+        });
+        std::fs::write(&path, old.to_string()).unwrap();
+
+        let queue = MutationQueue::open(&path, fixture::clock(at(0.0)));
+
+        assert_eq!(queue.count(), 1);
     }
 }

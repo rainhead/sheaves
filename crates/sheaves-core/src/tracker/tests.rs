@@ -71,9 +71,42 @@ fn row(machine: &Machine, notes: &str) -> TrackedEntry {
         .clone()
 }
 
+/// What the fake was asked to change, with each update, stop and delete that went
+/// through the changes endpoint shown as the request Kimai's own API would have
+/// taken for it: a `PATCH` or `DELETE` of `timesheets/{id}`, whose body holds the
+/// fields the change set (a stop sets only `end`). Creates stay as they were sent,
+/// to `sheaves/changes`.
+fn changes_as_requests(fake: &FakeKimai) -> Vec<FakeCall> {
+    fake.writes()
+        .into_iter()
+        .map(|mut call| {
+            if !call.is(Method::Post, "sheaves/changes") {
+                return call;
+            }
+            let body = call.body.clone();
+            if let Some(update) = body.get("update") {
+                let mut fields = update.clone();
+                let id = fields.as_object_mut().and_then(|f| f.remove("timesheet"));
+                call.method = Method::Patch;
+                call.path = format!("timesheets/{}", id.unwrap_or_default());
+                call.body = fields;
+            } else if let Some(stop) = body.get("stop") {
+                call.method = Method::Patch;
+                call.path = format!("timesheets/{}", stop["timesheet"]);
+                call.body = serde_json::json!({"end": stop["end"]});
+            } else if let Some(delete) = body.get("delete") {
+                call.method = Method::Delete;
+                call.path = format!("timesheets/{}", delete["timesheet"]);
+                call.body = serde_json::Value::Null;
+            }
+            call
+        })
+        .collect()
+}
+
 /// The requests of `method` to `path`.
 fn writes(fake: &FakeKimai, method: Method, path: &str) -> Vec<FakeCall> {
-    fake.writes()
+    changes_as_requests(fake)
         .into_iter()
         .filter(|call| call.is(method, path))
         .collect()
@@ -762,7 +795,7 @@ mod timers {
 
         mac.tracker.start(&website_development(), None).await;
 
-        let writes = fake.writes();
+        let writes = changes_as_requests(&fake);
         assert_eq!(writes.len(), 2, "{writes:?}");
         assert!(writes[0].is(Method::Patch, &format!("timesheets/{first}")));
         assert_eq!(instant(&writes[0].body["end"]), at(0.0));
@@ -940,7 +973,11 @@ mod timers {
         let running = mac.tracker.state().running_entry().cloned().unwrap();
         mac.tracker.resume(&running).await;
 
-        assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+        assert!(
+            changes_as_requests(&fake).is_empty(),
+            "{:?}",
+            changes_as_requests(&fake)
+        );
     }
 
     #[tokio::test]
@@ -989,7 +1026,7 @@ mod timers {
 
         mac.tracker.start(&website_development(), None).await;
 
-        assert!(fake.writes().is_empty());
+        assert!(changes_as_requests(&fake).is_empty());
     }
 
     /// The day offered in "Start on Today" is not today, and the entry the user
@@ -1261,7 +1298,7 @@ mod editing {
             .retarget(&row(&mac, "Checkout"), &website_development())
             .await;
 
-        assert!(fake.writes().is_empty());
+        assert!(changes_as_requests(&fake).is_empty());
     }
 
     /// Editing the note sends one update for each run in the row.
@@ -1335,7 +1372,11 @@ mod editing {
         mac.tracker.update_hours(&locked, 3.0).await;
         mac.tracker.delete(&locked).await;
 
-        assert!(fake.writes().is_empty(), "{:?}", fake.writes());
+        assert!(
+            changes_as_requests(&fake).is_empty(),
+            "{:?}",
+            changes_as_requests(&fake)
+        );
         assert_eq!(mac.tracker.state().entries.len(), 1);
     }
 
@@ -1505,7 +1546,7 @@ mod editing {
             .await;
         mac.tracker.update_hours(&row(&mac, "Checkout"), -1.0).await;
 
-        assert!(fake.writes().is_empty());
+        assert!(changes_as_requests(&fake).is_empty());
     }
 
     #[tokio::test]
@@ -1537,7 +1578,7 @@ mod editing {
 
     /// The paths of the requests that used `method`, in order.
     fn writes_by(fake: &FakeKimai, method: Method) -> Vec<String> {
-        fake.writes()
+        changes_as_requests(fake)
             .into_iter()
             .filter(|call| call.method == method)
             .map(|call| call.path)
@@ -1588,7 +1629,7 @@ mod editing {
             .log_time(&target, today().adding_days(-1), 1e12, Some("Old"))
             .await;
 
-        assert!(fake.writes().is_empty());
+        assert!(changes_as_requests(&fake).is_empty());
         assert_eq!(fake.timesheets().len(), 1);
         assert_eq!(mac.tracker.state().entries, before);
         assert_eq!(mac.tracker.state().pending_count, 0);
@@ -2810,7 +2851,7 @@ mod resolving_an_absence {
             .resolve(&absence(), &running, &AbsenceResolution::Keep)
             .await;
 
-        assert!(fake.writes().is_empty());
+        assert!(changes_as_requests(&fake).is_empty());
     }
 
     /// The end goes to the moment the user left, and nothing else is created.
@@ -2822,7 +2863,7 @@ mod resolving_an_absence {
             .resolve(&absence(), &running, &AbsenceResolution::TrimAndStop)
             .await;
 
-        let writes = fake.writes();
+        let writes = changes_as_requests(&fake);
         assert_eq!(writes.len(), 1, "{writes:?}");
         assert!(writes[0].is(Method::Patch, &format!("timesheets/{id}")));
         assert_eq!(instant(&writes[0].body["end"]), at(30.0));
@@ -2843,7 +2884,7 @@ mod resolving_an_absence {
             .resolve(&absence(), &running, &AbsenceResolution::TrimAndContinue)
             .await;
 
-        let writes = fake.writes();
+        let writes = changes_as_requests(&fake);
         assert_eq!(writes.len(), 2, "{writes:?}");
         assert!(writes[0].is(Method::Patch, &format!("timesheets/{id}")));
         assert_eq!(instant(&writes[0].body["end"]), at(30.0));
@@ -2908,7 +2949,7 @@ mod resolving_an_absence {
             .resolve(&earlier, &running, &AbsenceResolution::TrimAndStop)
             .await;
 
-        assert!(fake.writes().is_empty());
+        assert!(changes_as_requests(&fake).is_empty());
     }
 
     /// Asked about while its create was still queued, answered once it had landed:
@@ -2994,7 +3035,7 @@ mod resolving_an_absence {
             .resolve(&absence(), &running, &AbsenceResolution::TrimAndStop)
             .await;
 
-        assert!(fake.writes().is_empty());
+        assert!(changes_as_requests(&fake).is_empty());
     }
 
     /// The stretch another machine last saw the user in can land a minute late and
@@ -3022,7 +3063,7 @@ mod resolving_an_absence {
             .resolve(&absence(), &running, &AbsenceResolution::TrimAndStop)
             .await;
 
-        assert!(fake.writes().is_empty());
+        assert!(changes_as_requests(&fake).is_empty());
     }
 
     /// Trimming an absence and logging it is one change: the stop, the new run and
@@ -3193,6 +3234,13 @@ mod two_machines {
             setup(&fake);
             let mac = machine(&fake).await;
             let hostess = machine(&fake).await;
+            // Each machine sends its own id, which the server records on the ends
+            // it sets: a stop reads it to tell its machine's ends from the other's.
+            mac.tracker
+                .join(Arc::new(crate::peers::Peers::new(300.0, "mac1")));
+            hostess
+                .tracker
+                .join(Arc::new(crate::peers::Peers::new(300.0, "hos1")));
             Self {
                 fake,
                 server_clock,
@@ -3607,7 +3655,7 @@ mod rows_on_screen {
         mac.tracker.update_notes(&locked, "Renamed").await;
         mac.tracker.delete(&locked).await;
 
-        assert!(fake.writes().is_empty());
+        assert!(changes_as_requests(&fake).is_empty());
         assert_eq!(fake.timesheet(open).unwrap().description, "Checkout");
     }
 

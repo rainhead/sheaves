@@ -348,4 +348,16 @@ impl Timesheet {
             .and_then(|field| field.value.as_deref())
             .filter(|value| !value.is_empty())
     }
+
+    /// Who last set this entry's end through the changes endpoint, and what end
+    /// they set: the machine id and the end. `None` when the field is absent, or
+    /// its text can't be read, which is taken as nobody having recorded one.
+    /// Compare the end with [`Timesheet::end`]: a later edit elsewhere leaves
+    /// the field behind, and the two then differ.
+    pub fn sheaves_end(&self) -> Option<(String, Timestamp)> {
+        let value: serde_json::Value = serde_json::from_str(self.meta(super::fields::END)?).ok()?;
+        let machine = value.get("machine")?.as_str()?.to_string();
+        let end = parse_time(value.get("end")?.as_str()?).ok()?;
+        Some((machine, end))
+    }
 }

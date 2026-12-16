@@ -8,7 +8,7 @@ mod client;
 mod models;
 
 pub use client::{
-    Credentials, KimaiClient, NewTimesheet, ServerError, TimesheetQuery, TimesheetUpdate,
+    Change, Credentials, KimaiClient, NewTimesheet, ServerError, TimesheetQuery, TimesheetUpdate,
     server_key,
 };
 pub(crate) use models::parse_time;
@@ -25,6 +25,12 @@ pub mod fields {
     /// The local id the app gave an entry before the server had one. The plugin
     /// fills it from the `X-Sheaves-Create-Id` request header.
     pub const CREATE_ID: &str = "sheaves_create_id";
+    /// The ids of the last 20 updates and stops the changes endpoint applied to
+    /// the entry, as a JSON array, oldest first. Only the server reads it.
+    pub const CHANGES: &str = "sheaves_changes";
+    /// Who set the entry's end, as `{"machine": "ab12", "end": "<UTC instant>"}`;
+    /// read it with [`Timesheet::sheaves_end`](super::Timesheet::sheaves_end).
+    pub const END: &str = "sheaves_end";
     /// The id the entry had in Harvest, for imported history.
     pub const HARVEST_ID: &str = "harvest_id";
 }
@@ -33,15 +39,20 @@ pub mod fields {
 pub const CREATE_ID_HEADER: &str = "X-Sheaves-Create-Id";
 
 /// The header the Sheaves plugin's changes endpoint answers with: `yes` when the
-/// change was applied now, `no` when it had been applied before.
+/// change was applied now, `no` when it had been applied before, and `conflict`
+/// when a stop found the entry's end no longer what the stop was decided from.
 pub const APPLIED_HEADER: &str = "X-Sheaves-Applied";
 
-/// Whether a change sent to the Sheaves plugin was applied by this request or
-/// by an earlier one.
+/// What the changes endpoint did with a change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Applied {
+pub enum Outcome {
+    /// This request applied it.
     Now,
+    /// An earlier request applied it; nothing changed now.
     Before,
+    /// A stop that was not applied, because the entry's end is no longer the one
+    /// the stop was decided from. Nothing changed; the reply is the entry as it is.
+    Conflict,
 }
 
 #[cfg(test)]

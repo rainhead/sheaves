@@ -1,13 +1,14 @@
 //! Local changes waiting to reach the Kimai server, persisted and sent in order.
 //!
-//! `docs/kimai-port.md` (phase 3) is the design this follows. In short: each
-//! change names one Kimai entry and carries the times the user acted at, so a
-//! change sent hours late still says what happened. Neither the server nor the
-//! client can make a change conditional on nobody having changed the entry since,
-//! so where another machine may have acted in between, the queue reads the entry
-//! back first and decides, and the day view marks what it can't settle (entries
-//! that overlap) for the user. Compare-and-swap through the server's plugin would
-//! settle it exactly; that is issue #69.
+//! `docs/kimai-port.md` (phases 3 and 4b) is the design this follows. In short:
+//! each change names one Kimai entry and carries the times the user acted at, so a
+//! change sent hours late still says what happened. Every change goes through the
+//! Sheaves plugin's changes endpoint under its own id, which the server applies at
+//! most once, so a retry after a lost reply is safe. A stop is the one change
+//! decided from what the queue reads, so it is sent only while the entry's end is
+//! still the one that was read; where another machine acted in between, the queue
+//! reads the entry back and decides again, and the day view marks what it can't
+//! settle (entries that overlap) for the user.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,7 +21,7 @@ use uuid::Uuid;
 
 use crate::clock::Clock;
 use crate::kimai::{
-    Applied, KimaiClient, NewTimesheet, ServerError, Timesheet, TimesheetUpdate, fields,
+    Change, KimaiClient, NewTimesheet, Outcome, ServerError, Timesheet, TimesheetUpdate,
 };
 use crate::models::seconds_between;
 use crate::persistence;
@@ -149,18 +150,25 @@ struct Queued {
     id: Uuid,
     mutation: Mutation,
     /// When it was last sent. Set before the request goes, so that after a failure
-    /// that leaves it unclear whether the server saved a create, the next attempt
-    /// looks for it before posting a second one.
+    /// that leaves it unclear whether the server saved a create, a later stop
+    /// can't fold into it (see `amend_create`).
     #[serde(default)]
     attempted_at: Option<Timestamp>,
-    /// What the last attempt sent, recorded before it went: the entry a stop
-    /// ended, which can be another run of the row than the one it names, and the
-    /// end it or a create carried. A retry after a lost reply reads these to
-    /// recognise its own earlier attempt.
+    /// For a stop: the stop it decided on, recorded before it was sent. A retry
+    /// after a lost reply sends this same stop under the same change id, and the
+    /// server, which remembers the id, applies it once.
     #[serde(default)]
-    sent_to: Option<i64>,
-    #[serde(default)]
-    sent_end: Option<Timestamp>,
+    sent_stop: Option<SentStop>,
+}
+
+/// A stop the queue decided on after reading the entry: end `timesheet` at `end`,
+/// provided its end is still `end_was` (`None`: running).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct SentStop {
+    change_id: Uuid,
+    timesheet: i64,
+    end: Timestamp,
+    end_was: Option<Timestamp>,
 }
 
 impl Queued {
@@ -169,8 +177,7 @@ impl Queued {
             id: Uuid::new_v4(),
             mutation,
             attempted_at: None,
-            sent_to: None,
-            sent_end: None,
+            sent_stop: None,
         }
     }
 }
@@ -195,11 +202,6 @@ struct Stored {
     /// mapping has to outlive the create.
     #[serde(default)]
     resolved: Vec<Resolution>,
-    /// The end this queue last wrote to each entry, newest last. A stop that finds
-    /// its entry ended reads this to tell its own earlier attempt, or a create it
-    /// posted already ended, from another machine's stop.
-    #[serde(default)]
-    written_ends: Vec<WrittenEnd>,
     /// Whose work this is, or `None` for a queue nobody has claimed yet.
     #[serde(default)]
     owner: Option<Owner>,
@@ -209,12 +211,6 @@ struct Stored {
 struct Resolution {
     local: Uuid,
     server_id: i64,
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-struct WrittenEnd {
-    server_id: i64,
-    end: Timestamp,
 }
 
 /// An ordered, persisted list of local changes waiting to reach the server.
@@ -233,6 +229,10 @@ pub struct MutationQueue {
     path: PathBuf,
     clock: Arc<dyn Clock>,
 }
+
+/// How many times one drain reads an entry and decides a stop again, after the
+/// server found the entry's end changed since the last decision.
+const MAX_DECISIONS: usize = 3;
 
 /// Enough history to cover any plausible in-flight mutation without growing forever.
 const HISTORY_LIMIT: usize = 200;
@@ -324,7 +324,6 @@ impl MutationQueue {
             {
                 state.pending.clear();
                 state.resolved.clear();
-                state.written_ends.clear();
             }
             state.owner = Some(owner);
         });
@@ -340,7 +339,6 @@ impl MutationQueue {
             }
             if state.owner.is_none() || state.pending.is_empty() {
                 state.resolved.clear();
-                state.written_ends.clear();
                 state.owner = Some(owner);
             }
         });
@@ -394,8 +392,9 @@ impl MutationQueue {
     }
 
     /// Sends queued mutations to the server in order, stopping at the first
-    /// retryable failure.
-    pub async fn drain(&self, client: &KimaiClient) -> DrainReport {
+    /// retryable failure. `machine` is this machine's id, which the server
+    /// records as the one that set any end these changes set.
+    pub async fn drain(&self, client: &KimaiClient, machine: &str) -> DrainReport {
         // The loop awaits the network, so a second caller can arrive partway
         // through. Two drains would read the same first mutation, send it twice, and
         // then each remove one, duplicating a mutation and losing its successor.
@@ -422,7 +421,7 @@ impl MutationQueue {
                     // the moment it lands, and the stop takes its place as an
                     // ordinary mutation with ordinary retries.
                     let local = *local;
-                    match self.deliver_create(&head, client).await {
+                    match self.deliver_create(&head, client, machine).await {
                         Ok(Created::Withdrawn) => {
                             self.change(|state| {
                                 if state.pending.first().map(|queued| queued.id) == Some(head.id) {
@@ -457,7 +456,10 @@ impl MutationQueue {
                     }
                 }
                 Mutation::Stop { id, stopped_at } => {
-                    match self.deliver_stop(&head, *id, *stopped_at, client).await {
+                    match self
+                        .deliver_stop(&head, *id, *stopped_at, client, machine)
+                        .await
+                    {
                         Ok(()) => {
                             self.remove_head(head.id);
                             Ok(())
@@ -465,7 +467,7 @@ impl MutationQueue {
                         Err(error) => Err(error),
                     }
                 }
-                _ => match self.apply(&mutation, client).await {
+                _ => match self.apply(&head, client, machine).await {
                     Ok(()) => {
                         self.remove_head(head.id);
                         Ok(())
@@ -508,17 +510,26 @@ impl MutationQueue {
         });
     }
 
-    /// Records, before the request goes, that `head` is being sent, to which
-    /// entry and with which end.
-    fn mark_sent(&self, head: &Queued, to: Option<i64>, end: Option<Timestamp>) {
+    /// Records, before the request goes, that `head` is being sent.
+    fn mark_sent(&self, head: &Queued) {
         let now = self.clock.now();
         self.change(|state| {
             if let Some(first) = state.pending.first_mut()
                 && first.id == head.id
             {
                 first.attempted_at = Some(now);
-                first.sent_to = to;
-                first.sent_end = end;
+            }
+        });
+    }
+
+    /// Records the stop `head` decided on (or, with `None`, forgets it), before it
+    /// is sent, so that a retry sends the same one.
+    fn record_stop(&self, head: &Queued, stop: Option<SentStop>) {
+        self.change(|state| {
+            if let Some(first) = state.pending.first_mut()
+                && first.id == head.id
+            {
+                first.sent_stop = stop;
             }
         });
     }
@@ -554,6 +565,7 @@ impl MutationQueue {
         &self,
         head: &Queued,
         client: &KimaiClient,
+        machine: &str,
     ) -> Result<Created, ServerError> {
         let Mutation::Create {
             local,
@@ -587,11 +599,12 @@ impl MutationQueue {
         {
             post_end = Some(whole_second(stopped).max(begin));
         }
-        self.mark_sent(head, None, post_end);
+        self.mark_sent(head);
         let tags: &[&str] = if *logged { &[LOGGED_TAG] } else { &[] };
         let (timesheet, applied) = client
             .create_once(
                 *local,
+                machine,
                 &NewTimesheet {
                     project: target.project.id,
                     activity: target.task.id,
@@ -603,19 +616,11 @@ impl MutationQueue {
                 },
             )
             .await?;
-        if applied == Applied::Before {
+        if applied == Outcome::Before {
             log::info!(
                 "entry {} was made by an earlier attempt; not made again",
                 timesheet.id
             );
-        }
-        // The end this create gave the entry is this queue's own, whether it was
-        // sent or the server chose it because a later timer won; a later stop must
-        // know it as such, not as another machine's.
-        if let Some(entry_end) = timesheet.end
-            && (applied == Applied::Now || Some(entry_end) == head.sent_end)
-        {
-            self.remember_end(timesheet.id, entry_end);
         }
         // Made running by an earlier attempt, though the user has since ended it:
         // end it as they did. Found ended though wanted running: someone stopped
@@ -630,54 +635,98 @@ impl MutationQueue {
         Ok(Created::Landed(Box::new(timesheet), follow_up))
     }
 
-    /// Delivers a stop, after reading the entry back. See the design for the
-    /// cases; in short, the stop ends what the user stopped, unless something later
-    /// than the stop has changed it.
+    /// Delivers a stop. The first time, it reads the entry back and decides what
+    /// to end and when (see `decide_stop`), records that decision, and sends it as
+    /// a conditional stop: the server applies it only while the entry's end is still
+    /// the one that was read. After a lost reply, the same stop goes again under
+    /// the same change id, so it applies once. If the end changed in between, the
+    /// server says so, and the queue reads and decides again, at most
+    /// `MAX_DECISIONS` times in one drain.
     async fn deliver_stop(
         &self,
         head: &Queued,
         id: EntryId,
         stopped_at: Timestamp,
         client: &KimaiClient,
+        machine: &str,
     ) -> Result<(), ServerError> {
         let server_id = self.server_id(id).ok_or(ServerError::NotFound)?;
         let stopped_at = whole_second(stopped_at);
-        // An earlier attempt ended another run of the row and its reply was lost.
-        // Found ended where it was sent, it landed; read as another machine's
-        // stop, the retry would look for a running run and could end one the user
-        // started since.
-        if let Some(sent_to) = head.sent_to
-            && sent_to != server_id
-            && let Some(sent) = head.sent_end
-        {
-            match client.timesheet(sent_to).await {
-                Ok(earlier) if earlier.end == Some(sent) => {
-                    log::info!("the stop of entry {server_id} landed on entry {sent_to} before");
+        let mut decided = head.sent_stop.clone();
+        for _ in 0..MAX_DECISIONS {
+            let stop = match decided.take() {
+                Some(stop) => stop,
+                None => {
+                    let Some(stop) = self
+                        .decide_stop(server_id, stopped_at, client, machine)
+                        .await?
+                    else {
+                        return Ok(());
+                    };
+                    self.record_stop(head, Some(stop.clone()));
+                    stop
+                }
+            };
+            self.mark_sent(head);
+            let change = Change::Stop {
+                timesheet: stop.timesheet,
+                end: stop.end,
+                end_was: stop.end_was,
+            };
+            match client.apply_change(stop.change_id, machine, &change).await {
+                Ok((_, Outcome::Conflict)) => {
+                    log::info!(
+                        "the end of entry {} changed since the stop was decided; deciding again",
+                        stop.timesheet
+                    );
+                    self.record_stop(head, None);
+                }
+                Ok((_, Outcome::Before)) => {
+                    log::info!("the stop of entry {} had landed before", stop.timesheet);
                     return Ok(());
                 }
-                Ok(_) | Err(ServerError::NotFound) => {}
-                Err(error) => return Err(kept_for_later(error)),
+                Ok((_, Outcome::Now)) => return Ok(()),
+                Err(error) => return landed::<()>(Err(error)),
             }
         }
+        Err(ServerError::Network {
+            reason: format!("entry {server_id} kept changing while it was being stopped"),
+        })
+    }
+
+    /// Reads the entry and decides which entry to end, and at what time: what the
+    /// user stopped, unless something later than the stop has changed it. `None`
+    /// when nothing is to be sent.
+    async fn decide_stop(
+        &self,
+        server_id: i64,
+        stopped_at: Timestamp,
+        client: &KimaiClient,
+        machine: &str,
+    ) -> Result<Option<SentStop>, ServerError> {
         let timesheet = match client.timesheet(server_id).await {
             Ok(timesheet) => timesheet,
             // Deleted since: nothing to stop.
             Err(ServerError::NotFound) => {
                 log::info!("not sending the stop of entry {server_id}: it was deleted");
-                return Ok(());
+                return Ok(None);
             }
             Err(error) => return Err(kept_for_later(error)),
         };
         if timesheet.exported {
             log::info!("not sending the stop of entry {server_id}: it was invoiced");
-            return Ok(());
+            return Ok(None);
         }
         let decision = match timesheet.end {
             None => end_for_running(&timesheet, stopped_at),
-            Some(end) if self.wrote_end(server_id, end) => {
-                // Ended where this queue ended it: by this stop's earlier attempt, or
-                // by a create posted already ended at the start of a later timer. The
-                // user's stop stands if it came first.
+            Some(end)
+                if timesheet
+                    .sheaves_end()
+                    .is_some_and(|(by, set)| by == machine && set == end) =>
+            {
+                // Ended by this machine through the server: by an earlier stop, or
+                // by a create saved already ended at the start of a later timer.
+                // The user's stop stands if it came first.
                 (stopped_at < end).then(|| (server_id, stopped_at.max(timesheet.begin)))
             }
             Some(_) => {
@@ -702,38 +751,36 @@ impl MutationQueue {
             log::info!(
                 "not sending the stop of entry {server_id}: another client stopped or changed it since"
             );
-            return Ok(());
+            return Ok(None);
         };
-        self.mark_sent(head, Some(target), Some(end));
-        // Remembered before it is sent, so that a retry after a lost reply finds
-        // the end as its own rather than as another machine's stop. Taken for
-        // another machine's, the retry would look for a running entry in the row
-        // and could end one the user started since.
-        self.remember_end(target, end);
-        let update = TimesheetUpdate {
-            end: Some(end),
-            ..TimesheetUpdate::default()
+        // The end the stop will replace: the entry's own, or none for the running
+        // run it found in the row.
+        let end_was = if target == server_id {
+            timesheet.end
+        } else {
+            None
         };
-        let stopped = client.update_timesheet(target, &update).await;
-        let had_presence = match &stopped {
-            Ok(timesheet) => timesheet.meta(fields::PRESENCE).is_some(),
-            Err(_) => false,
-        };
-        landed(stopped)?;
-        // A finished entry carries nothing of presence: the stretches were only ever
-        // about the timer while it ran. The stop has landed, so a failure here costs
-        // only a stale field on the entry.
-        if had_presence && let Err(error) = client.set_meta(target, fields::PRESENCE, "").await {
-            log::info!("could not clear what was shared on entry {target}: {error}");
-        }
-        Ok(())
+        Ok(Some(SentStop {
+            change_id: Uuid::new_v4(),
+            timesheet: target,
+            end,
+            end_was,
+        }))
     }
 
-    async fn apply(&self, mutation: &Mutation, client: &KimaiClient) -> Result<(), ServerError> {
+    /// Sends an update or a delete under the queued change's own id, so a retry
+    /// after a lost reply applies once.
+    async fn apply(
+        &self,
+        head: &Queued,
+        client: &KimaiClient,
+        machine: &str,
+    ) -> Result<(), ServerError> {
+        let mutation = &head.mutation;
         let server_id = self
             .server_id(mutation.subject())
             .ok_or(ServerError::NotFound)?;
-        match mutation {
+        let change = match mutation {
             Mutation::Create { .. } | Mutation::Stop { .. } => {
                 unreachable!("creates and stops have their own delivery")
             }
@@ -743,22 +790,21 @@ impl MutationQueue {
                 begin,
                 end,
                 ..
-            } => {
-                let update = TimesheetUpdate {
+            } => Change::Update {
+                timesheet: server_id,
+                update: TimesheetUpdate {
                     project: target.as_ref().map(|target| target.project.id),
                     activity: target.as_ref().map(|target| target.task.id),
                     begin: begin.map(whole_second),
                     end: end.map(whole_second),
                     description: notes.as_deref(),
-                };
-                if let Some(end) = end {
-                    self.remember_end(server_id, whole_second(*end));
-                }
-                landed(client.update_timesheet(server_id, &update).await)?;
-            }
-            Mutation::Delete { .. } => client.delete_timesheet(server_id).await?,
-        }
-        Ok(())
+                },
+            },
+            Mutation::Delete { .. } => Change::Delete {
+                timesheet: server_id,
+            },
+        };
+        landed(client.apply_change(head.id, machine, &change).await)
     }
 
     /// The server id `id` stands for: its own, or the one its create earned.
@@ -775,31 +821,6 @@ impl MutationQueue {
                 .find(|resolution| resolution.local == local)
                 .map(|resolution| resolution.server_id),
         }
-    }
-
-    /// Whether this queue has written `end` to the entry. Every end it wrote is
-    /// kept, not only the latest: an end recorded for a write that then failed
-    /// before the server applied it must not hide the one the server still holds.
-    fn wrote_end(&self, server_id: i64, end: Timestamp) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .written_ends
-            .iter()
-            .any(|written| written.server_id == server_id && written.end == end)
-    }
-
-    fn remember_end(&self, server_id: i64, end: Timestamp) {
-        self.change(|state| {
-            state
-                .written_ends
-                .retain(|written| !(written.server_id == server_id && written.end == end));
-            state.written_ends.push(WrittenEnd { server_id, end });
-            if state.written_ends.len() > HISTORY_LIMIT {
-                let excess = state.written_ends.len() - HISTORY_LIMIT;
-                state.written_ends.drain(..excess);
-            }
-        });
     }
 
     /// Applies `change` to the state and persists the result.

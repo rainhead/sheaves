@@ -12,7 +12,7 @@ use url::Url;
 use uuid::Uuid;
 
 use super::models::{Activity, Customer, Project, Timesheet, TimesheetConfig, User, format_time};
-use super::{APPLIED_HEADER, Applied, CREATE_ID_HEADER};
+use super::{APPLIED_HEADER, CREATE_ID_HEADER, Outcome};
 use crate::models::decode_described;
 use crate::transport::{Method, Request, Response, Transport, USER_AGENT, retry_after};
 
@@ -158,6 +158,26 @@ pub struct TimesheetUpdate<'a> {
     pub begin: Option<Timestamp>,
     pub end: Option<Timestamp>,
     pub description: Option<&'a str>,
+}
+
+/// One change the changes endpoint applies at most once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change<'a> {
+    Create(NewTimesheet<'a>),
+    Update {
+        timesheet: i64,
+        update: TimesheetUpdate<'a>,
+    },
+    /// Ends an entry, but only while its end is still `end_was` (`None` for a
+    /// running entry): the end the sender read when it decided on this stop.
+    Stop {
+        timesheet: i64,
+        end: Timestamp,
+        end_was: Option<Timestamp>,
+    },
+    Delete {
+        timesheet: i64,
+    },
 }
 
 /// Which entries `GET timesheets` lists. The server lists the newest first.
@@ -344,26 +364,89 @@ impl KimaiClient {
     /// as it is now, without making another. Without an `end` it starts a timer,
     /// and in the same step ends a timer begun at or before `begin` at `begin`;
     /// if a timer begun after `begin` is running, the entry is saved ended where
-    /// that one begins. A `logged` tag is made if it doesn't exist.
+    /// that one begins. A `logged` tag is made if it doesn't exist. A thin
+    /// wrapper over [`apply_change`](Self::apply_change).
     pub async fn create_once(
         &self,
         id: Uuid,
+        machine: &str,
         new: &NewTimesheet<'_>,
-    ) -> Result<(Timesheet, Applied), ServerError> {
-        let body = serde_json::json!({ "id": id.to_string(), "create": timesheet_fields(new) });
-        let request = self.json_request("sheaves/changes", Method::Post, &body)?;
+    ) -> Result<(Timesheet, Outcome), ServerError> {
+        match self
+            .apply_change(id, machine, &Change::Create(new.clone()))
+            .await?
+        {
+            (Some(timesheet), outcome) => Ok((timesheet, outcome)),
+            (None, _) => Err(ServerError::Decoding {
+                endpoint: CHANGES_PATH.to_string(),
+                detail: "a create was answered without an entry".to_string(),
+            }),
+        }
+    }
+
+    /// Sends one change to the Sheaves plugin's changes endpoint, which applies
+    /// it at most once under `id`: sent again after a lost reply, it answers
+    /// [`Outcome::Before`] and changes nothing. `machine` is this machine's id,
+    /// which the server records as the one that set any end the change sets.
+    ///
+    /// The entry comes back as it is now, or `None` for a delete (which answers
+    /// 204, and `Before` when the entry was gone already).
+    pub async fn apply_change(
+        &self,
+        id: Uuid,
+        machine: &str,
+        change: &Change<'_>,
+    ) -> Result<(Option<Timesheet>, Outcome), ServerError> {
+        let mut body = serde_json::Map::new();
+        body.insert("id".into(), id.to_string().into());
+        body.insert("machine".into(), machine.into());
+        match change {
+            Change::Create(new) => {
+                body.insert("create".into(), timesheet_fields(new).into());
+            }
+            Change::Update { timesheet, update } => {
+                let mut fields = update_fields(update);
+                fields.insert("timesheet".into(), (*timesheet).into());
+                body.insert("update".into(), fields.into());
+            }
+            Change::Stop {
+                timesheet,
+                end,
+                end_was,
+            } => {
+                body.insert(
+                    "stop".into(),
+                    serde_json::json!({
+                        "timesheet": timesheet,
+                        "end": format_time(*end),
+                        "endWas": end_was.map(format_time),
+                    }),
+                );
+            }
+            Change::Delete { timesheet } => {
+                body.insert(
+                    "delete".into(),
+                    serde_json::json!({ "timesheet": timesheet }),
+                );
+            }
+        }
+        let request = self.json_request(CHANGES_PATH, Method::Post, &body)?;
         let response = self.perform(request).await?;
-        let applied = match response.header(APPLIED_HEADER) {
-            Some("yes") => Applied::Now,
-            Some("no") => Applied::Before,
+        let outcome = match response.header(APPLIED_HEADER) {
+            Some("yes") => Outcome::Now,
+            Some("no") => Outcome::Before,
+            Some("conflict") => Outcome::Conflict,
             other => {
                 return Err(ServerError::Decoding {
-                    endpoint: "sheaves/changes".to_string(),
+                    endpoint: CHANGES_PATH.to_string(),
                     detail: format!("{APPLIED_HEADER} was {other:?}"),
                 });
             }
         };
-        Ok((decode(&response.body, "sheaves/changes")?, applied))
+        if matches!(change, Change::Delete { .. }) {
+            return Ok((None, outcome));
+        }
+        Ok((Some(decode(&response.body, CHANGES_PATH)?), outcome))
     }
 
     /// Changes the fields of entry `id` that `update` sets. Sending the same update
@@ -373,22 +456,7 @@ impl KimaiClient {
         id: i64,
         update: &TimesheetUpdate<'_>,
     ) -> Result<Timesheet, ServerError> {
-        let mut body = serde_json::Map::new();
-        if let Some(project) = update.project {
-            body.insert("project".into(), project.into());
-        }
-        if let Some(activity) = update.activity {
-            body.insert("activity".into(), activity.into());
-        }
-        if let Some(begin) = update.begin {
-            body.insert("begin".into(), format_time(begin).into());
-        }
-        if let Some(end) = update.end {
-            body.insert("end".into(), format_time(end).into());
-        }
-        if let Some(description) = update.description {
-            body.insert("description".into(), description.into());
-        }
+        let body = update_fields(update);
         let path = format!("timesheets/{id}");
         let request = self.json_request(&path, Method::Patch, &body)?;
         let response = self.perform(request).await?;
@@ -563,6 +631,29 @@ fn visible_or_not() -> [(&'static str, String); 1] {
 /// seconds, and no offset.
 fn wall_clock(time: DateTime) -> String {
     time.strftime("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
+const CHANGES_PATH: &str = "sheaves/changes";
+
+/// The fields of an update that are set, as Kimai's `PATCH` takes them.
+fn update_fields(update: &TimesheetUpdate<'_>) -> serde_json::Map<String, serde_json::Value> {
+    let mut body = serde_json::Map::new();
+    if let Some(project) = update.project {
+        body.insert("project".into(), project.into());
+    }
+    if let Some(activity) = update.activity {
+        body.insert("activity".into(), activity.into());
+    }
+    if let Some(begin) = update.begin {
+        body.insert("begin".into(), format_time(begin).into());
+    }
+    if let Some(end) = update.end {
+        body.insert("end".into(), format_time(end).into());
+    }
+    if let Some(description) = update.description {
+        body.insert("description".into(), description.into());
+    }
+    body
 }
 
 /// A new entry's fields, as Kimai's create takes them.

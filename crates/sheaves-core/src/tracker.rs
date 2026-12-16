@@ -865,7 +865,14 @@ impl TimeTracker {
             }
         }
 
-        let report = inner.queue.drain(&inner.client).await;
+        let machine = inner
+            .peers
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|peers| peers.machine().to_string())
+            .unwrap_or_default();
+        let report = inner.queue.drain(&inner.client, &machine).await;
         let pending = inner.queue.count() as u32;
         inner.update(|state| {
             adopt(state, &report.resolved);

@@ -35,11 +35,15 @@ use uuid::Uuid;
 use sheaves_core::clock::ManualClock;
 use sheaves_core::fake_kimai::FakeKimai;
 use sheaves_core::kimai::{
-    Applied, Credentials, KimaiClient, NewTimesheet, ServerError, Timesheet, TimesheetQuery, fields,
+    Change, Credentials, KimaiClient, NewTimesheet, Outcome, ServerError, Timesheet,
+    TimesheetQuery, TimesheetUpdate, fields,
 };
 use sheaves_core::transport::{HttpTransport, Transport};
 
 const LOGGED: &str = "logged";
+/// The machine id the scenarios send as, and another machine's.
+const MACHINE: &str = "mac1";
+const OTHER_MACHINE: &str = "hos1";
 
 /// Real servers take one scenario at a time.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
@@ -229,7 +233,7 @@ impl World {
         begin: Timestamp,
         end: Option<Timestamp>,
         tags: &[&str],
-    ) -> Result<(Timesheet, Applied), ServerError> {
+    ) -> Result<(Timesheet, Outcome), ServerError> {
         self.create_in(self.project, id, begin, end, tags).await
     }
 
@@ -240,7 +244,7 @@ impl World {
         begin: Timestamp,
         end: Option<Timestamp>,
         tags: &[&str],
-    ) -> Result<(Timesheet, Applied), ServerError> {
+    ) -> Result<(Timesheet, Outcome), ServerError> {
         create_in(&self.client, project, self.activity, id, begin, end, tags).await
     }
 
@@ -250,6 +254,31 @@ impl World {
             .await
             .unwrap()
             .0
+    }
+
+    /// Sends `change` under `id` as this machine.
+    async fn change(
+        &self,
+        id: Uuid,
+        change: &Change<'_>,
+    ) -> Result<(Option<Timesheet>, Outcome), ServerError> {
+        self.client.apply_change(id, MACHINE, change).await
+    }
+
+    /// Stops `entry` at `end`, from the end the caller says it read.
+    async fn stop(
+        &self,
+        id: Uuid,
+        entry: i64,
+        end: Timestamp,
+        end_was: Option<Timestamp>,
+    ) -> Result<(Option<Timesheet>, Outcome), ServerError> {
+        let change = Change::Stop {
+            timesheet: entry,
+            end,
+            end_was,
+        };
+        self.change(id, &change).await
     }
 
     async fn read(&self, id: i64) -> Timesheet {
@@ -271,10 +300,11 @@ async fn create_in(
     begin: Timestamp,
     end: Option<Timestamp>,
     tags: &[&str],
-) -> Result<(Timesheet, Applied), ServerError> {
+) -> Result<(Timesheet, Outcome), ServerError> {
     client
         .create_once(
             id,
+            MACHINE,
             &NewTimesheet {
                 project,
                 activity,
@@ -338,6 +368,12 @@ contract!(a_running_entry_begun_the_same_second_is_ended);
 contract!(a_finished_create_ends_no_running_entry);
 contract!(the_logged_tag_is_on_the_entry);
 contract!(a_refusal_makes_nothing_and_is_refused_again);
+contract!(a_stop_ends_the_entry_records_who_and_clears_presence);
+contract!(a_repeated_stop_changes_nothing_more);
+contract!(a_stop_of_an_entry_ended_meanwhile_conflicts);
+contract!(an_update_applies_once);
+contract!(a_delete_sent_twice_is_done_once);
+contract!(an_invoiced_entry_refuses_every_change);
 
 /// Only a real server has the lock the plugin takes on the user's row, so only a
 /// real server can show that it holds.
@@ -364,7 +400,7 @@ async fn the_same_create_sent_five_times_at_once_makes_one_entry() {
     }
 
     let entries = world.entries().await;
-    let answers: Vec<(Timesheet, Applied)> = answers
+    let answers: Vec<(Timesheet, Outcome)> = answers
         .into_iter()
         .map(|answer| answer.expect("every copy gets an answer"))
         .collect();
@@ -373,7 +409,7 @@ async fn the_same_create_sent_five_times_at_once_makes_one_entry() {
     assert_eq!(
         answers
             .iter()
-            .filter(|(_, applied)| *applied == Applied::Now)
+            .filter(|(_, applied)| *applied == Outcome::Now)
             .count(),
         1
     );
@@ -390,7 +426,7 @@ mod scenarios {
             .await
             .unwrap();
 
-        assert_eq!(applied, Applied::Now);
+        assert_eq!(applied, Outcome::Now);
         assert_eq!(entry.begin, world.at(9, 0));
         assert_eq!(entry.end, Some(world.at(10, 0)));
         assert_eq!(entry.project.id, world.project);
@@ -413,8 +449,8 @@ mod scenarios {
             .await
             .unwrap();
 
-        assert_eq!(first_applied, Applied::Now);
-        assert_eq!(second_applied, Applied::Before);
+        assert_eq!(first_applied, Outcome::Now);
+        assert_eq!(second_applied, Outcome::Before);
         assert_eq!(first.id, second.id);
         assert_eq!(second.begin, world.at(9, 0));
         assert_eq!(second.end, Some(world.at(10, 0)));
@@ -536,7 +572,196 @@ mod scenarios {
             .create(id, world.at(10, 0), Some(world.at(11, 0)), &[])
             .await
             .unwrap();
-        assert_eq!(applied, Applied::Now);
+        assert_eq!(applied, Outcome::Now);
         assert_eq!(made.begin, world.at(10, 0));
+    }
+
+    /// A stop ends the running entry. The server records which machine set the
+    /// end, and the entry no longer carries what the machines shared while it ran.
+    pub async fn a_stop_ends_the_entry_records_who_and_clears_presence(world: &World) {
+        let running = world.running(world.at(9, 0)).await;
+        world
+            .client
+            .set_meta(running.id, fields::PRESENCE, "the mac")
+            .await
+            .unwrap();
+
+        let (entry, outcome) = world
+            .stop(Uuid::new_v4(), running.id, world.at(10, 0), None)
+            .await
+            .unwrap();
+
+        let entry = entry.unwrap();
+        assert_eq!(outcome, Outcome::Now);
+        assert_eq!(entry.end, Some(world.at(10, 0)));
+        let read = world.read(running.id).await;
+        assert_eq!(read.end, Some(world.at(10, 0)));
+        assert_eq!(read.meta(fields::PRESENCE), None);
+        assert_eq!(
+            read.sheaves_end(),
+            Some((MACHINE.to_string(), world.at(10, 0)))
+        );
+    }
+
+    /// The reply to a stop was lost, so the same stop is sent again. The entry
+    /// ends once, and the second answer says it was applied before.
+    pub async fn a_repeated_stop_changes_nothing_more(world: &World) {
+        let running = world.running(world.at(9, 0)).await;
+        let id = Uuid::new_v4();
+
+        let (_, first) = world
+            .stop(id, running.id, world.at(10, 0), None)
+            .await
+            .unwrap();
+        let (entry, second) = world
+            .stop(id, running.id, world.at(10, 0), None)
+            .await
+            .unwrap();
+
+        assert_eq!((first, second), (Outcome::Now, Outcome::Before));
+        assert_eq!(entry.unwrap().end, Some(world.at(10, 0)));
+    }
+
+    /// A stop decided when the entry was running, sent after another machine
+    /// stopped it, is not applied: the answer is a conflict carrying the entry
+    /// as it is, and the other machine's end stands. A stop that names the
+    /// current end does apply.
+    pub async fn a_stop_of_an_entry_ended_meanwhile_conflicts(world: &World) {
+        let running = world.running(world.at(9, 0)).await;
+        world
+            .client
+            .apply_change(
+                Uuid::new_v4(),
+                OTHER_MACHINE,
+                &Change::Stop {
+                    timesheet: running.id,
+                    end: world.at(11, 0),
+                    end_was: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let (entry, outcome) = world
+            .stop(Uuid::new_v4(), running.id, world.at(10, 0), None)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, Outcome::Conflict);
+        assert_eq!(entry.unwrap().end, Some(world.at(11, 0)));
+        let read = world.read(running.id).await;
+        assert_eq!(read.end, Some(world.at(11, 0)));
+        assert_eq!(
+            read.sheaves_end(),
+            Some((OTHER_MACHINE.to_string(), world.at(11, 0)))
+        );
+
+        let (entry, outcome) = world
+            .stop(
+                Uuid::new_v4(),
+                running.id,
+                world.at(10, 0),
+                Some(world.at(11, 0)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Now);
+        assert_eq!(entry.unwrap().end, Some(world.at(10, 0)));
+    }
+
+    /// An update changes what it names. Sent again under the same id after
+    /// another client changed the entry, it is not applied again.
+    pub async fn an_update_applies_once(world: &World) {
+        let (entry, _) = world
+            .create(Uuid::new_v4(), world.at(9, 0), Some(world.at(10, 0)), &[])
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let change = Change::Update {
+            timesheet: entry.id,
+            update: TimesheetUpdate {
+                end: Some(world.at(11, 0)),
+                description: Some("Done"),
+                ..TimesheetUpdate::default()
+            },
+        };
+
+        let (updated, first) = world.change(id, &change).await.unwrap();
+        world
+            .client
+            .update_timesheet(
+                entry.id,
+                &TimesheetUpdate {
+                    description: Some("Elsewhere"),
+                    ..TimesheetUpdate::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (again, second) = world.change(id, &change).await.unwrap();
+
+        assert_eq!((first, second), (Outcome::Now, Outcome::Before));
+        let updated = updated.unwrap();
+        assert_eq!(updated.end, Some(world.at(11, 0)));
+        assert_eq!(updated.description, "Done");
+        assert_eq!(
+            world.read(entry.id).await.sheaves_end(),
+            Some((MACHINE.to_string(), world.at(11, 0)))
+        );
+        assert_eq!(again.unwrap().description, "Elsewhere");
+    }
+
+    /// A delete removes the entry. Sent again, it finds the entry gone and
+    /// answers that it was done before.
+    pub async fn a_delete_sent_twice_is_done_once(world: &World) {
+        let (entry, _) = world
+            .create(Uuid::new_v4(), world.at(9, 0), Some(world.at(10, 0)), &[])
+            .await
+            .unwrap();
+        let change = Change::Delete {
+            timesheet: entry.id,
+        };
+
+        let (gone, first) = world.change(Uuid::new_v4(), &change).await.unwrap();
+        let (_, second) = world.change(Uuid::new_v4(), &change).await.unwrap();
+
+        assert!(gone.is_none());
+        assert_eq!((first, second), (Outcome::Now, Outcome::Before));
+        assert!(world.entries().await.is_empty());
+    }
+
+    /// An invoiced entry may not be stopped, updated or deleted: 403, and
+    /// nothing is recorded. Only the fake can invoice an entry from here.
+    pub async fn an_invoiced_entry_refuses_every_change(world: &World) {
+        let Some(fake) = &world.fake else {
+            return;
+        };
+        let running = world.running(world.at(9, 0)).await;
+        fake.edit(running.id, |entry| entry.exported = true);
+        let update = Change::Update {
+            timesheet: running.id,
+            update: TimesheetUpdate {
+                description: Some("x"),
+                ..TimesheetUpdate::default()
+            },
+        };
+
+        let stopped = world
+            .stop(Uuid::new_v4(), running.id, world.at(10, 0), None)
+            .await;
+        let updated = world.change(Uuid::new_v4(), &update).await;
+        let deleted = world
+            .change(
+                Uuid::new_v4(),
+                &Change::Delete {
+                    timesheet: running.id,
+                },
+            )
+            .await;
+
+        for result in [stopped, updated, deleted] {
+            assert_eq!(result.unwrap_err(), ServerError::Forbidden);
+        }
+        assert!(world.read(running.id).await.end.is_none());
     }
 }
