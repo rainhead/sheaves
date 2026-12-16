@@ -903,6 +903,42 @@ Doctrine's savepoints, so `TimesheetService`'s own transactions nest inside it):
 - The tracker, runs and rows, the mutations the apps queue, presence, and the
   tracker's tests don't change.
 
+**The wire, as built.** Every body has `id` (a UUID) and `machine` (the
+four-character id presence already uses, from `machine.json`), and exactly one
+of these:
+
+| change   | fields                                                                  |
+|----------|-------------------------------------------------------------------------|
+| `create` | `project`, `activity`, `begin`, `end` (absent or null: running), `description`, `tags` (comma-separated) |
+| `update` | `timesheet`, and any of `begin`, `end`, `project`, `activity`, `description`, applied as `PATCH` applies them |
+| `stop`   | `timesheet`, `end`, `endWas` (the end the queue read: a time, or null for a running entry) |
+| `delete` | `timesheet` |
+
+Times go out as instants with `Z`, as everywhere else. The reply to a create,
+an update or a stop is the entry as `GET /api/timesheets/{id}` gives it; to a
+delete, `204`. The header `X-Sheaves-Applied` says `yes` (applied now), `no`
+(applied before; nothing changed now) or, for a stop only, `conflict` (the
+entry's end no longer equals `endWas`; nothing changed, and the reply carries
+the entry as it is). A delete of an entry that is gone answers `204` with `no`.
+Refusals are Kimai's own `400`, `403` and `404`.
+
+Two hidden custom fields on each entry:
+- `sheaves_changes`: a JSON array of the ids of the last 20 updates and stops
+  applied to the entry, oldest first. (A create's id is in `sheaves_create_id`.)
+- `sheaves_end`: `{"machine": "ab12", "end": "2026-12-16T18:00:00Z"}`, written
+  whenever the endpoint sets an entry's end: a stop, an update that sets `end`,
+  a create saved with an end (sent or because a later timer won), and an entry a
+  switch ended, each with the sending machine. Writing an end also clears
+  `sheaves_presence`. A stop reads the field to tell an end its own machine
+  wrote, which it may move earlier, from anyone else's: only while the entry's
+  end still equals the one recorded.
+
+The queue records the stop it decided before sending it (its change id, the
+entry, the end and `endWas`), and a retry sends that same stop. On `conflict`
+it forgets that stop, reads the entry and decides again under a new change id,
+at most three times in one drain. Updates and deletes are sent under the
+queued change's own id.
+
 **Order of work, and a checkpoint.** The create comes first: exactly once,
 with the timer switch in one transaction. It reuses `sheaves_create_id`, needs
 no new field, and removes most of what the reviews kept finding. It can ship
