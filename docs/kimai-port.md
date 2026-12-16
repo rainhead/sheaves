@@ -983,6 +983,32 @@ server by 2026-12-23, phase 4 ships as it is, with round 2's fixes to the
 queue, and this phase moves to after the switch-over. The tracker's side is the
 same either way.
 
+**Built on 2026-12-16, ahead of the checkpoint.** Creates, updates, stops and
+deletes all go through the endpoint. The queue no longer keeps a list of the
+ends it wrote, a record of what each attempt sent, or a date window to search
+for a lost create. The contract tests (`crates/sheaves-core/tests/contract.rs`)
+pass against the fake and against the test Kimai:
+
+```sh
+SHEAVES_CONTRACT_SERVER=http://127.0.0.1:8020 \
+SHEAVES_CONTRACT_TOKEN_FILE=<a file holding a test user's API token> \
+  run-tests cargo test -p sheaves-core --test contract
+```
+
+They make their entries on a random day in 2001, delete them afterwards, and
+refuse to run while the account has a running timer. Two things learned on the
+way:
+- Kimai's request decoder hands numbers and nulls in a JSON body on as text,
+  for its forms, so the endpoint reads an entry id from text and empty text as
+  no end.
+- A plugin's routes load only if the bundle's `getPath()` returns its own
+  folder, as the review predicted.
+
+A stop that keeps meeting a changed end gives up after three decisions in one
+drain and waits for the next. Until a machine has joined presence it sends an
+empty machine id; the apps join before the first sync, so only the demo and
+tests do this.
+
 ### Phase 5: the apps, docs and a release (Mac, then Hostess)
 
 Sign-in already asks for the server address and token (phase 4). Remove
