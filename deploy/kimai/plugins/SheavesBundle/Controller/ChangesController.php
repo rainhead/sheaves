@@ -8,6 +8,7 @@ use App\Entity\User;
 use App\Repository\TagRepository;
 use App\Repository\TimesheetRepository;
 use App\Timesheet\TimesheetService;
+use Doctrine\DBAL\LockMode;
 use Doctrine\ORM\EntityManagerInterface;
 use KimaiPlugin\SheavesBundle\EventSubscriber\CreateIdSubscriber;
 use KimaiPlugin\SheavesBundle\EventSubscriber\MetaFieldSubscriber;
@@ -53,7 +54,7 @@ final class ChangesController extends AbstractController
     public const ENDPOINT = 'X-Sheaves-Endpoint';
 
     /** How many change ids an entry keeps. The queue sends one change at a time. */
-    private const KEPT_CHANGES = 20;
+    private const KEPT_CHANGES = 100;
 
     /** The tag Sheaves puts on time logged without a timer. */
     private const LOGGED_TAG = 'logged';
@@ -154,13 +155,14 @@ final class ChangesController extends AbstractController
             // begun at or before this create ends where this one begins, and one
             // begun after it means this create was overtaken, so it is saved
             // ended where that one begins.
+            $actives = $this->lockedActiveEntries($user);
             $later = null;
-            foreach ($this->timesheets->getActiveEntries($user) as $active) {
+            foreach ($actives as $active) {
                 if ($active->getBegin() > $begin) {
                     $later = $later === null ? $active->getBegin() : min($later, $active->getBegin());
                 }
             }
-            foreach ($this->timesheets->getActiveEntries($user) as $active) {
+            foreach ($actives as $active) {
                 if ($active->getBegin() <= $begin) {
                     $this->end($active, $begin, $machine);
                 }
@@ -273,9 +275,28 @@ final class ChangesController extends AbstractController
         if ($id === null) {
             return null;
         }
-        $timesheet = $this->timesheets->find($id);
+        // Locked as it is read: Kimai's own writes, such as a stop pressed in its
+        // web pages, don't take the user's lock, but they do wait for the row's,
+        // and a locking read sees the latest committed end rather than the
+        // transaction's snapshot.
+        $timesheet = $this->entityManager->find(Timesheet::class, $id, LockMode::PESSIMISTIC_WRITE);
 
         return $timesheet !== null && $timesheet->getUser()?->getId() === $user->getId() ? $timesheet : null;
+    }
+
+    /**
+     * The user's running entries, locked as they are read, for the same reason as
+     * in ownTimesheet.
+     *
+     * @return list<Timesheet>
+     */
+    private function lockedActiveEntries(User $user): array
+    {
+        return $this->entityManager
+            ->createQuery('SELECT t FROM ' . Timesheet::class . ' t WHERE t.user = :user AND t.end IS NULL')
+            ->setParameter('user', $user)
+            ->setLockMode(LockMode::PESSIMISTIC_WRITE)
+            ->getResult();
     }
 
     /**
