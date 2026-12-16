@@ -10,6 +10,7 @@ pub mod credentials;
 pub mod demo;
 pub mod ffi;
 pub mod hours;
+pub mod kimai;
 pub mod models;
 pub mod peers;
 pub mod persistence;
