@@ -345,6 +345,80 @@ mod syncing {
         };
         assert!(reason.contains("users/me"), "{reason}");
     }
+
+    /// The user starts a timer while a sync is waiting for the server's list. The
+    /// list was asked for before the server heard of the new timer, so it lacks
+    /// it; the timer must still be on screen in every state published from the
+    /// moment it started.
+    #[tokio::test]
+    async fn a_timer_started_during_a_sync_never_vanishes() {
+        let (fake, _) = server();
+        let held = Held::new(fake.clone(), "timesheets");
+        let mac = Machine::new(held.clone(), at(0.0));
+        mac.tracker.sync().await;
+        // Whether a timer has been shown running yet, and the revisions published
+        // without it afterwards.
+        let record: Arc<std::sync::Mutex<(bool, Vec<u64>)>> = Arc::default();
+        let sink = record.clone();
+        mac.tracker.observe(move |state| {
+            let mut record = sink.lock().unwrap();
+            if state.running_entry().is_some() {
+                record.0 = true;
+            } else if record.0 {
+                record.1.push(state.revision);
+            }
+        });
+
+        held.hold();
+        let syncing = {
+            let tracker = mac.tracker.clone();
+            tokio::spawn(async move { tracker.sync().await })
+        };
+        while held.held() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let starting = {
+            let tracker = mac.tracker.clone();
+            tokio::spawn(async move { tracker.start(&website_development(), None).await })
+        };
+        // The start shows at once, and then waits its turn behind the sync.
+        while mac.tracker.state().running_entry().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        held.release();
+        syncing.await.unwrap();
+        starting.await.unwrap();
+
+        assert_eq!(record.lock().unwrap().1, Vec::<u64>::new());
+        assert!(mac.tracker.state().running_entry().is_some());
+        assert_eq!(fake.running().len(), 1);
+    }
+
+    /// The user changes their time zone in Kimai. The account is read again with
+    /// the projects, ten minutes on, and the day follows the new zone.
+    #[tokio::test]
+    async fn the_account_is_read_again_after_ten_minutes() {
+        let (fake, _) = server();
+        let mac = machine(&fake).await;
+        assert_eq!(
+            mac.tracker.state().account.unwrap().time_zone,
+            fixture::ZONE
+        );
+        fake.set_time_zone("Pacific/Auckland");
+        mac.tracker.sync().await;
+        assert_eq!(
+            mac.tracker.state().account.unwrap().time_zone,
+            fixture::ZONE
+        );
+
+        // Eleven minutes past nine in Los Angeles is the next morning in Auckland.
+        mac.set(at(11.0));
+        mac.tracker.sync().await;
+
+        let state = mac.tracker.state();
+        assert_eq!(state.account.unwrap().time_zone, "Pacific/Auckland");
+        assert_eq!(state.today, today().adding_days(1));
+    }
 }
 
 /// The shells draw from these snapshots alone, so every change has to reach them.
@@ -1449,6 +1523,29 @@ mod editing {
 
         assert_eq!(fake.timesheet(second).unwrap().description, "Renamed");
     }
+
+    /// A number of hours typed by mistake, far past what a day or a year holds,
+    /// changes nothing and does not crash.
+    #[tokio::test]
+    async fn an_enormous_number_of_hours_is_ignored() {
+        let (fake, _) = server();
+        insert_noted(&fake, &website_development(), "Checkout", -120.0, -60.0);
+        let mac = machine(&fake).await;
+        let before = mac.tracker.state().entries;
+        let target = website_development();
+        fake.forget_calls();
+
+        mac.tracker.update_hours(&before[0], 1e12).await;
+        mac.tracker.log_time(&target, today(), 1e12, None).await;
+        mac.tracker
+            .log_time(&target, today().adding_days(-1), 1e12, Some("Old"))
+            .await;
+
+        assert!(fake.writes().is_empty());
+        assert_eq!(fake.timesheets().len(), 1);
+        assert_eq!(mac.tracker.state().entries, before);
+        assert_eq!(mac.tracker.state().pending_count, 0);
+    }
 }
 
 // MARK: Logging time without a timer
@@ -2437,6 +2534,42 @@ mod queue_ownership {
             },
         );
     }
+
+    /// Changes queued on one spelling of a server's address stay the user's when
+    /// they sign in again with another spelling of it: it is the same server.
+    async fn keeps_the_queue_when_signing_in_as(spelling: &str) {
+        let (fake, _) = server();
+        fake.add_user(FakeUser {
+            id: fake.user_id(),
+            username: "pat".to_string(),
+            alias: None,
+            timezone: fixture::ZONE.to_string(),
+            preferences: Vec::new(),
+            token: "renewed".to_string(),
+        });
+        let directory = queue_one_start_offline(&fake).await;
+        let mac = Machine::in_directory(fake.clone(), at(0.0), directory, Some(2));
+
+        let result = mac
+            .tracker
+            .connect(Credentials::new(spelling, "renewed"), false)
+            .await;
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(mac.tracker.state().pending_count, 0);
+        assert_eq!(writes(&fake, Method::Post, "timesheets").len(), 1);
+        assert_eq!(fake.running().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_trailing_slash_is_the_same_server() {
+        keeps_the_queue_when_signing_in_as(&format!("{SERVER}/")).await;
+    }
+
+    #[tokio::test]
+    async fn an_upper_case_host_is_the_same_server() {
+        keeps_the_queue_when_signing_in_as("HTTPS://KIMAI.TEST").await;
+    }
 }
 
 // MARK: Answering a question about an absence
@@ -2693,6 +2826,56 @@ mod resolving_an_absence {
             .await;
 
         assert!(fake.writes().is_empty());
+    }
+
+    /// Trimming an absence and logging it is one change: the stop, the new run and
+    /// the logged time are all saved on disk before the tracker waits for the
+    /// network, so a quit in between cannot keep one without the others.
+    #[tokio::test]
+    async fn trim_and_log_queues_all_three_changes_before_the_network_is_asked() {
+        let (fake, _) = server();
+        insert(&fake, &website_development(), -120.0, -60.0);
+        let id = insert_running(&fake, &website_development(), "", 0.0);
+        let held = Held::new(fake.clone(), "timesheets");
+        let mac = Machine::new(held.clone(), at(75.0));
+        mac.tracker.sync().await;
+        let running = mac.tracker.state().running_entry().cloned().unwrap();
+
+        held.hold();
+        let resolving = {
+            let tracker = mac.tracker.clone();
+            tokio::spawn(async move {
+                tracker
+                    .resolve(
+                        &absence(),
+                        &running,
+                        &AbsenceResolution::TrimAndLog(meeting()),
+                    )
+                    .await
+            })
+        };
+        while held.held() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let queued = mac.queue().pending();
+        held.release();
+        resolving.await.unwrap();
+
+        assert_eq!(queued.len(), 3, "{queued:?}");
+        assert!(matches!(
+            &queued[0],
+            Mutation::Stop { id: EntryId::Server(stopped), stopped_at }
+                if *stopped == id && *stopped_at == at(30.0)
+        ));
+        assert!(matches!(
+            &queued[1],
+            Mutation::Create { begin, end: None, logged: false, .. } if *begin == at(60.0)
+        ));
+        assert!(matches!(
+            &queued[2],
+            Mutation::Create { begin, end: Some(end), logged: true, .. }
+                if *begin == at(30.0) && *end == at(60.0)
+        ));
     }
 }
 
@@ -3128,6 +3311,50 @@ mod two_machines {
         assert_eq!(running.notes.as_deref(), Some("Mockups"));
         assert_eq!(running.timer_started_at, Some(at(10.0)));
         assert!(!running.is_pending);
+    }
+
+    /// The app holds a row of two runs. Another machine then moves the first run
+    /// to a different row, which the app syncs. Deleting the app's old copy of the
+    /// row deletes the run that stayed, and nothing of the row the other run
+    /// joined.
+    #[tokio::test]
+    async fn deleting_a_stale_row_leaves_the_runs_that_moved_away() {
+        let (fake, _) = server();
+        let moved = insert_noted(&fake, &website_development(), "Checkout", -180.0, -150.0);
+        let stayed = insert_noted(&fake, &website_development(), "Checkout", -120.0, -90.0);
+        let other = insert_noted(&fake, &website_development(), "Review", -60.0, -30.0);
+        let mac = machine(&fake).await;
+        let stale = row(&mac, "Checkout");
+        assert_eq!(stale.runs.len(), 2);
+        fake.edit(moved, |entry| entry.description = "Review".to_string());
+        mac.tracker.sync().await;
+
+        mac.tracker.delete(&stale).await;
+
+        assert!(fake.timesheet(stayed).is_none());
+        assert!(fake.timesheet(moved).is_some());
+        assert!(fake.timesheet(other).is_some());
+        assert_eq!(row(&mac, "Review").runs.len(), 2);
+    }
+
+    /// Another machine renamed the running timer's note, and the app synced that
+    /// but still draws the old copy of the row. Stopping from the old copy stops
+    /// the timer the user saw running.
+    #[tokio::test]
+    async fn stopping_from_a_stale_copy_still_stops_the_timer() {
+        let (fake, _) = server();
+        let id = insert_running(&fake, &website_development(), "Checkout", -30.0);
+        let mac = machine(&fake).await;
+        let stale = row(&mac, "Checkout");
+        assert!(stale.is_running);
+        fake.edit(id, |entry| entry.description = "Renamed".to_string());
+        mac.tracker.sync().await;
+
+        mac.tracker.stop(&stale).await;
+
+        assert_eq!(fake.timesheet(id).unwrap().end, Some(at(0.0)));
+        assert!(fake.running().is_empty());
+        assert!(mac.tracker.state().running_entry().is_none());
     }
 }
 

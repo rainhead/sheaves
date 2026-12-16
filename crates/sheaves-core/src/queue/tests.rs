@@ -266,6 +266,122 @@ mod creates {
         assert_eq!(harness.fake.timesheets()[0].begin, at(0.0));
     }
 
+    /// A create posted already ended, because another machine's later timer won,
+    /// whose reply was lost. The retry adopts it, and the user's stop made at a
+    /// later time must not be taken for another machine's: it would end the other
+    /// machine's timer, which is in the same row.
+    #[tokio::test]
+    async fn a_stop_after_an_adopted_ended_create_leaves_the_other_timer_running() {
+        let harness = Harness::new();
+        let other = harness.fake.insert(fixture::timesheet(
+            &harness.fake,
+            &website_development(),
+            "Checkout",
+            at(10.0),
+            None,
+        ));
+        let local = Uuid::new_v4();
+        harness.queue.enqueue(create(local, at(0.0), None));
+        harness
+            .fake
+            .fault(Method::Post, "timesheets", FaultKind::LoseReply, 1);
+        harness.drain().await;
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Local(local),
+            stopped_at: at(20.0),
+        });
+
+        harness.drain().await;
+
+        assert!(harness.queue.is_empty());
+        assert!(harness.fake.timesheet(other).unwrap().is_running());
+        let created = harness
+            .fake
+            .timesheets()
+            .into_iter()
+            .find(|entry| entry.id != other)
+            .unwrap();
+        assert_eq!(created.end, Some(at(10.0)));
+    }
+
+    /// The user started a timer and deleted it before it was ever sent. Nothing
+    /// is posted, so the timer another machine is running is not ended for time
+    /// the user took back.
+    #[tokio::test]
+    async fn a_create_deleted_before_it_was_sent_posts_nothing() {
+        let harness = Harness::new();
+        let running = harness.insert(&website_design(), at(-60.0), None);
+        let local = Uuid::new_v4();
+        harness.queue.enqueue(create(local, at(0.0), None));
+        harness.queue.enqueue(Mutation::Delete {
+            id: EntryId::Local(local),
+        });
+
+        harness.drain().await;
+
+        assert!(harness.fake.writes().is_empty());
+        assert!(harness.fake.timesheet(running).unwrap().is_running());
+        assert_eq!(harness.fake.timesheets().len(), 1);
+        assert!(harness.queue.is_empty());
+    }
+
+    /// The user started a timer and stopped it before it was ever sent (the stop
+    /// could not fold into the create). It is posted already ended at the stop,
+    /// so it does not end the timer another machine is running.
+    #[tokio::test]
+    async fn a_create_stopped_before_it_was_sent_is_posted_ended() {
+        let harness = Harness::new();
+        let running = harness.insert(&website_design(), at(-60.0), None);
+        let local = Uuid::new_v4();
+        harness.queue.enqueue(create(local, at(0.0), None));
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Local(local),
+            stopped_at: at(20.0),
+        });
+
+        harness.drain().await;
+
+        assert!(harness.fake.timesheet(running).unwrap().is_running());
+        let writes = harness.fake.writes();
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(writes[0].is(Method::Post, "timesheets"));
+        let created = harness
+            .fake
+            .timesheets()
+            .into_iter()
+            .find(|entry| entry.id != running)
+            .unwrap();
+        assert_eq!(created.begin, at(0.0));
+        assert_eq!(created.end, Some(at(20.0)));
+        assert!(harness.queue.is_empty());
+    }
+
+    /// Kimai refuses to make the "logged" tag. The user's time is still theirs: it
+    /// is saved without the tag, not lost.
+    #[tokio::test]
+    async fn logged_time_is_saved_untagged_when_the_tag_is_refused() {
+        let harness = Harness::new();
+        harness
+            .fake
+            .fault(Method::Post, "tags", FaultKind::Refuse(403), 1);
+        harness.queue.enqueue(Mutation::Create {
+            local: Uuid::new_v4(),
+            target: website_development(),
+            notes: String::new(),
+            begin: at(-120.0),
+            end: Some(at(-60.0)),
+            logged: true,
+        });
+
+        let report = harness.drain().await;
+
+        assert!(report.discarded.is_empty());
+        assert!(harness.queue.is_empty());
+        let saved = harness.fake.timesheets();
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].tags.is_empty());
+    }
+
     fn offset_by_fraction(time: Timestamp) -> Timestamp {
         crate::models::offset_by(time, 0.4)
     }
@@ -395,6 +511,95 @@ mod stops {
         harness.drain().await;
 
         assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(20.0)));
+    }
+
+    /// Another machine ended the entry and is running another run of the same
+    /// row, which this stop therefore ends, and the reply was lost. The user then
+    /// started a new run of the row a minute after the stop. The retry knows its
+    /// own earlier end and leaves the new run running.
+    #[tokio::test]
+    async fn a_retried_stop_that_ended_another_run_leaves_a_newer_run_alone() {
+        let harness = Harness::new();
+        let first = harness.insert(&website_development(), at(0.0), Some(at(20.0)));
+        let second = harness.insert(&website_development(), at(20.0), None);
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Server(first),
+            stopped_at: at(60.0),
+        });
+        harness.fake.fault(
+            Method::Patch,
+            &format!("timesheets/{second}"),
+            FaultKind::LoseReply,
+            1,
+        );
+        harness.drain().await;
+        assert_eq!(harness.fake.timesheet(second).unwrap().end, Some(at(60.0)));
+        let resumed = harness.insert(&website_development(), at(61.0), None);
+
+        harness.drain().await;
+
+        assert!(harness.queue.is_empty());
+        assert!(harness.fake.timesheet(resumed).unwrap().is_running());
+    }
+
+    /// Kimai refuses to read the entry back, with an error that says nothing
+    /// about the stop. The stop waits for the next drain instead of being thrown
+    /// away.
+    #[tokio::test]
+    async fn a_stop_whose_read_back_is_refused_waits_for_the_next_drain() {
+        let harness = Harness::new();
+        let id = harness.insert(&website_development(), at(0.0), None);
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Server(id),
+            stopped_at: at(45.0),
+        });
+        harness.fake.fault(
+            Method::Get,
+            &format!("timesheets/{id}"),
+            FaultKind::Refuse(403),
+            1,
+        );
+
+        let first = harness.drain().await;
+
+        assert!(first.discarded.is_empty());
+        assert!(first.stopped_with.is_some());
+        assert_eq!(harness.queue.count(), 1);
+        assert!(harness.fake.timesheet(id).unwrap().is_running());
+
+        harness.drain().await;
+
+        assert!(harness.queue.is_empty());
+        assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(45.0)));
+    }
+
+    /// The user stopped at a moment with a fraction of a second. Kimai keeps
+    /// whole seconds, so the entry ends at the whole second, and after a lost
+    /// reply the retry knows that end as its own and leaves a run the user started
+    /// since alone.
+    #[tokio::test]
+    async fn a_stop_at_a_fraction_of_a_second_ends_at_the_whole_second() {
+        let harness = Harness::new();
+        let id = harness.insert(&website_development(), at(0.0), None);
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Server(id),
+            stopped_at: crate::models::offset_by(at(45.0), 0.4),
+        });
+        harness.fake.fault(
+            Method::Patch,
+            &format!("timesheets/{id}"),
+            FaultKind::LoseReply,
+            1,
+        );
+        harness.drain().await;
+        assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(45.0)));
+        let resumed = harness.insert(&website_development(), at(46.0), None);
+
+        harness.drain().await;
+
+        assert!(harness.queue.is_empty());
+        assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(45.0)));
+        assert!(harness.fake.timesheet(resumed).unwrap().is_running());
     }
 
     #[tokio::test]
