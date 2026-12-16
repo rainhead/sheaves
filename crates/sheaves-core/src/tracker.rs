@@ -412,15 +412,20 @@ impl State {
             .filter_map(|id| queue.server_id(*id).map(EntryId::Server))
             .collect();
         names.extend(earned);
+        // Only a row in the same invoiced state: when the run the copy is named by
+        // was invoiced since, the copy means the open runs left, not the locked row
+        // that now holds its id.
+        let same_state = |row: &&TrackedEntry| row.is_locked == entry.is_locked;
         // The row's own id first: a run that moved to another row since takes the
         // row with it only when nothing else names it.
         self.entries
             .iter()
+            .filter(same_state)
             .find(|row| row.is_named_by(entry.id))
             .or_else(|| {
                 self.entries
                     .iter()
-                    .filter(|row| row.is_locked == entry.is_locked)
+                    .filter(same_state)
                     .find(|row| names.iter().any(|id| row.is_named_by(*id)))
             })
             .cloned()

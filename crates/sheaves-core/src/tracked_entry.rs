@@ -347,3 +347,435 @@ pub fn group_by_project<'a>(
     }
     grouped
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::offset_by;
+    use crate::test_support::fixture::{self, at, zone};
+
+    /// A finished timer run on Website and Development with no note, from `from`
+    /// to `to` minutes after nine.
+    fn run(id: i64, from: f64, to: f64) -> Run {
+        Run {
+            id: EntryId::Server(id),
+            project: Reference::new(fixture::WEBSITE, "Website"),
+            task: Reference::new(fixture::DEVELOPMENT, "Development"),
+            client: Some(Reference::new(1, "Acme")),
+            notes: String::new(),
+            begin: at(from),
+            end: Some(at(to)),
+            is_locked: false,
+            is_billable: true,
+            is_logged: false,
+            is_pending: false,
+            updated_at: at(to),
+        }
+    }
+
+    fn running(id: i64, from: f64) -> Run {
+        Run {
+            end: None,
+            updated_at: at(from),
+            ..run(id, from, from)
+        }
+    }
+
+    /// The same run on another note.
+    fn noted(run: Run, notes: &str) -> Run {
+        Run {
+            notes: notes.to_string(),
+            ..run
+        }
+    }
+
+    fn build(runs: &[Run], context: &[Run], now: f64) -> Vec<TrackedEntry> {
+        rows(runs, context, &zone(), at(now))
+    }
+
+    mod running_time {
+        use super::*;
+
+        fn row(banked: f64, started_at: Option<Timestamp>) -> TrackedEntry {
+            let mut row = build(&[run(1, 0.0, 30.0)], &[], 60.0).remove(0);
+            row.banked_hours = banked;
+            row.is_running = started_at.is_some();
+            row.timer_started_at = started_at;
+            row
+        }
+
+        #[test]
+        fn a_running_row_counts_up_from_what_it_banked() {
+            let started = at(0.0);
+            assert_eq!(
+                row(1.0, Some(started)).hours(offset_by(started, 1800.0)),
+                1.5
+            );
+        }
+
+        #[test]
+        fn a_stopped_row_holds_still() {
+            assert_eq!(row(2.25, None).hours(at(600.0)), 2.25);
+        }
+
+        /// Clock changes can put `now` behind the start of the run; a negative
+        /// duration in the menu bar would be worse than a stalled one.
+        #[test]
+        fn a_clock_that_steps_backwards_takes_nothing_off() {
+            let started = at(0.0);
+            assert_eq!(
+                row(1.0, Some(started)).hours(offset_by(started, -600.0)),
+                1.0
+            );
+        }
+    }
+
+    mod grouping {
+        use super::*;
+
+        #[test]
+        fn runs_on_one_project_task_and_note_make_one_row() {
+            let found = build(&[run(1, 0.0, 30.0), run(2, 60.0, 90.0)], &[], 120.0);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].runs, [EntryId::Server(1), EntryId::Server(2)]);
+            assert_eq!(found[0].banked_hours, 1.0);
+        }
+
+        #[test]
+        fn another_note_makes_another_row() {
+            let found = build(
+                &[run(1, 0.0, 30.0), noted(run(2, 60.0, 90.0), "Checkout")],
+                &[],
+                120.0,
+            );
+            assert_eq!(found.len(), 2);
+            assert!(found.iter().all(|row| row.runs.len() == 1));
+        }
+
+        #[test]
+        fn another_task_or_project_makes_another_row() {
+            let other_task = Run {
+                task: Reference::new(fixture::DESIGN, "Design"),
+                ..run(2, 60.0, 90.0)
+            };
+            let other_project = Run {
+                project: Reference::new(fixture::SUPPORT, "Support"),
+                ..run(3, 100.0, 110.0)
+            };
+            let found = build(&[run(1, 0.0, 30.0), other_task, other_project], &[], 120.0);
+            assert_eq!(found.len(), 3);
+        }
+
+        #[test]
+        fn another_day_makes_another_row() {
+            let yesterday = Run {
+                begin: at(-24.0 * 60.0),
+                end: Some(at(-23.0 * 60.0)),
+                ..run(2, 0.0, 0.0)
+            };
+            let found = build(&[run(1, 0.0, 30.0), yesterday], &[], 120.0);
+            assert_eq!(found.len(), 2);
+            let days: Vec<CalendarDate> = found.iter().map(|row| row.spent_date).collect();
+            assert!(days.contains(&fixture::today()));
+            assert!(days.contains(&fixture::today().adding_days(-1)));
+        }
+
+        /// An invoiced run can't be changed, so a new run with the same note is a
+        /// row of its own: an action on it never touches what Kimai would refuse.
+        #[test]
+        fn invoiced_and_open_runs_are_separate_rows() {
+            let invoiced = Run {
+                is_locked: true,
+                ..run(1, 0.0, 30.0)
+            };
+            let found = build(&[invoiced, run(2, 60.0, 90.0)], &[], 120.0);
+            assert_eq!(found.len(), 2);
+            let locked: Vec<bool> = found.iter().map(|row| row.is_locked).collect();
+            assert!(locked.contains(&true) && locked.contains(&false));
+        }
+
+        #[test]
+        fn a_row_takes_its_notes_from_its_runs_and_none_when_empty() {
+            let found = build(&[noted(run(1, 0.0, 30.0), "Checkout")], &[], 60.0);
+            assert_eq!(found[0].notes.as_deref(), Some("Checkout"));
+            let found = build(&[run(1, 0.0, 30.0)], &[], 60.0);
+            assert_eq!(found[0].notes, None);
+        }
+
+        /// The row keeps its identity as runs are added, so an app holding it by id
+        /// still finds it.
+        #[test]
+        fn the_row_id_is_the_oldest_runs_whatever_the_order_given() {
+            let found = build(&[run(9, 60.0, 90.0), run(5, 0.0, 30.0)], &[], 120.0);
+            assert_eq!(found[0].id, EntryId::Server(5));
+            assert_eq!(found[0].runs, [EntryId::Server(5), EntryId::Server(9)]);
+        }
+
+        #[test]
+        fn a_row_is_named_by_any_of_its_runs() {
+            let found = build(&[run(1, 0.0, 30.0), run(2, 60.0, 90.0)], &[], 120.0);
+            assert!(found[0].is_named_by(EntryId::Server(1)));
+            assert!(found[0].is_named_by(EntryId::Server(2)));
+            assert!(!found[0].is_named_by(EntryId::Server(3)));
+        }
+
+        #[test]
+        fn a_row_is_pending_when_any_run_is() {
+            let pending = Run {
+                is_pending: true,
+                ..run(2, 60.0, 90.0)
+            };
+            let found = build(&[run(1, 0.0, 30.0), pending], &[], 120.0);
+            assert!(found[0].is_pending);
+        }
+
+        #[test]
+        fn a_running_row_comes_first_then_the_most_recent() {
+            let design = Run {
+                task: Reference::new(fixture::DESIGN, "Design"),
+                ..run(2, 60.0, 90.0)
+            };
+            let meetings = Run {
+                task: Reference::new(fixture::MEETINGS, "Meetings"),
+                ..running(3, 100.0)
+            };
+            let found = build(&[run(1, 0.0, 30.0), design, meetings], &[], 120.0);
+            let ids: Vec<EntryId> = found.iter().map(|row| row.id).collect();
+            assert_eq!(
+                ids,
+                [EntryId::Server(3), EntryId::Server(2), EntryId::Server(1)]
+            );
+        }
+    }
+
+    mod hours {
+        use super::*;
+
+        /// A finished run is banked; the running one is not, since a running row
+        /// adds live elapsed time on top of its banked hours.
+        #[test]
+        fn banked_hours_count_finished_runs_only() {
+            let found = build(&[run(1, 0.0, 30.0), running(2, 60.0)], &[], 120.0);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].banked_hours, 0.5);
+            assert!(found[0].is_running);
+            assert_eq!(found[0].timer_started_at, Some(at(60.0)));
+            assert_eq!(found[0].hours(at(120.0)), 1.5);
+        }
+
+        #[test]
+        fn a_row_with_no_running_run_has_no_start() {
+            let found = build(&[run(1, 0.0, 30.0)], &[], 120.0);
+            assert!(!found[0].is_running);
+            assert_eq!(found[0].timer_started_at, None);
+        }
+
+        /// Kimai files an entry under the day it starts, as a Harvest timer did.
+        #[test]
+        fn a_run_across_midnight_stays_on_the_day_it_began() {
+            // 23:30 to 00:30 in Los Angeles.
+            let late = Run {
+                begin: at(14.0 * 60.0 + 30.0),
+                end: Some(at(15.0 * 60.0 + 30.0)),
+                ..run(1, 0.0, 0.0)
+            };
+            let found = build(&[late], &[], 20.0 * 60.0);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].spent_date, fixture::today());
+            assert_eq!(found[0].banked_hours, 1.0);
+        }
+    }
+
+    mod overlaps {
+        use super::*;
+
+        #[test]
+        fn runs_that_share_time_are_marked() {
+            let found = build(
+                &[
+                    run(1, 0.0, 60.0),
+                    Run {
+                        task: Reference::new(fixture::DESIGN, "Design"),
+                        ..run(2, 30.0, 90.0)
+                    },
+                ],
+                &[],
+                120.0,
+            );
+            assert!(found.iter().all(|row| row.overlaps));
+        }
+
+        #[test]
+        fn runs_that_only_touch_are_not() {
+            let found = build(&[run(1, 0.0, 30.0), run(2, 30.0, 60.0)], &[], 120.0);
+            assert!(!found[0].overlaps);
+        }
+
+        #[test]
+        fn a_running_run_overlaps_up_to_now() {
+            let found = build(&[run(1, 0.0, 60.0), running(2, 30.0)], &[], 120.0);
+            assert!(found[0].overlaps);
+        }
+
+        #[test]
+        fn a_run_alone_does_not_overlap_itself() {
+            let found = build(&[run(1, 0.0, 60.0)], &[], 120.0);
+            assert!(!found[0].overlaps);
+        }
+
+        /// Logging an hour of a meeting while a timer ran is ordinary, so such an
+        /// entry is never marked, and doesn't mark the timer either.
+        #[test]
+        fn time_logged_without_a_timer_is_never_marked() {
+            let logged = Run {
+                is_logged: true,
+                task: Reference::new(fixture::MEETINGS, "Meetings"),
+                ..run(2, 15.0, 45.0)
+            };
+            let found = build(&[run(1, 0.0, 60.0), logged], &[], 120.0);
+            assert_eq!(found.len(), 2);
+            assert!(found.iter().all(|row| !row.overlaps));
+        }
+
+        /// A run from the evening before can reach into this morning. It makes no
+        /// row on today's list, but it is looked at.
+        #[test]
+        fn the_day_before_is_looked_at_but_makes_no_rows() {
+            // 23:00 the evening before until half past nine.
+            let late = Run {
+                begin: at(-10.0 * 60.0),
+                end: Some(at(30.0)),
+                ..run(2, 0.0, 0.0)
+            };
+            let found = build(&[run(1, 0.0, 60.0)], &[late], 120.0);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].runs, [EntryId::Server(1)]);
+            assert!(found[0].overlaps);
+        }
+
+        #[test]
+        fn context_that_ends_before_the_day_marks_nothing() {
+            let early = Run {
+                begin: at(-120.0),
+                end: Some(at(-60.0)),
+                ..run(2, 0.0, 0.0)
+            };
+            let found = build(&[run(1, 0.0, 60.0)], &[early], 120.0);
+            assert!(!found[0].overlaps);
+        }
+
+        /// One row's runs overlap one another when a second machine recorded the
+        /// same time; the row is marked, since it is the row to fix.
+        #[test]
+        fn runs_of_one_row_can_overlap_each_other() {
+            let found = build(&[run(1, 0.0, 60.0), run(2, 30.0, 90.0)], &[], 120.0);
+            assert_eq!(found.len(), 1);
+            assert!(found[0].overlaps);
+        }
+    }
+
+    mod forgotten_timers {
+        use super::*;
+
+        #[test]
+        fn a_run_longer_than_a_day_is_marked() {
+            let found = build(&[run(1, 0.0, 25.0 * 60.0)], &[], 26.0 * 60.0);
+            assert!(found[0].ran_over_a_day);
+        }
+
+        #[test]
+        fn a_running_run_is_counted_up_to_now() {
+            assert!(!build(&[running(1, 0.0)], &[], 23.0 * 60.0)[0].ran_over_a_day);
+            assert!(build(&[running(1, 0.0)], &[], 25.0 * 60.0)[0].ran_over_a_day);
+        }
+
+        #[test]
+        fn an_ordinary_run_is_not() {
+            assert!(!build(&[run(1, 0.0, 8.0 * 60.0)], &[], 600.0)[0].ran_over_a_day);
+        }
+    }
+
+    mod project_search {
+        use super::*;
+
+        fn project(name: &str, client: &str, tasks: &[&str]) -> ProjectTargets {
+            ProjectTargets {
+                project: Reference::new(1, name),
+                client: Some(Reference::new(2, client)),
+                tasks: tasks
+                    .iter()
+                    .enumerate()
+                    .map(|(id, task)| Reference::new(id as i64, *task))
+                    .collect(),
+            }
+        }
+
+        #[test]
+        fn finds_a_project_by_any_of_its_words() {
+            let store = project("Online Store", "123 Industries", &["Programming"]);
+            assert!(store.matches_query(""));
+            assert!(store.matches_query("store"));
+            assert!(store.matches_query("Industries prog"));
+            assert!(!store.matches_query("design"));
+        }
+    }
+
+    mod project_grouping {
+        use super::*;
+
+        fn target(project: i64, project_name: &str, task: i64, task_name: &str) -> TimerTarget {
+            TimerTarget {
+                project: Reference::new(project, project_name),
+                task: Reference::new(task, task_name),
+                client: Some(Reference::new(900 + project, format!("Client {project}"))),
+            }
+        }
+
+        fn names(references: &[Reference]) -> Vec<&str> {
+            references
+                .iter()
+                .map(|reference| reference.name.as_str())
+                .collect()
+        }
+
+        /// The picker shows one row per project, so the pairs have to collapse
+        /// without losing the ranking that put them in this order.
+        #[test]
+        fn groups_in_ranked_order() {
+            let targets = [
+                target(2, "Second", 20, "Programming"),
+                target(1, "First", 10, "Design"),
+                target(2, "Second", 21, "QA"),
+                target(1, "First", 11, "Research"),
+            ];
+            let grouped = group_by_project(&targets);
+            let projects: Vec<&str> = grouped
+                .iter()
+                .map(|group| group.project.name.as_str())
+                .collect();
+            assert_eq!(projects, ["Second", "First"]);
+            assert_eq!(names(&grouped[0].tasks), ["Programming", "QA"]);
+            assert_eq!(names(&grouped[1].tasks), ["Design", "Research"]);
+            assert_eq!(grouped[0].client.as_ref().unwrap().name, "Client 2");
+        }
+
+        #[test]
+        fn dedupes_tasks() {
+            let targets = [
+                target(1, "First", 10, "Design"),
+                target(1, "First", 10, "Design"),
+                target(1, "First", 11, "Research"),
+            ];
+            let grouped = group_by_project(&targets);
+            assert_eq!(grouped.len(), 1);
+            assert_eq!(names(&grouped[0].tasks), ["Design", "Research"]);
+        }
+
+        #[test]
+        fn identified_by_project() {
+            let grouped = group_by_project(&[target(1, "First", 10, "Design")]);
+            assert_eq!(grouped[0].id(), 1);
+            assert_eq!(grouped[0].target(Reference::new(10, "Design")).id(), "1:10");
+        }
+    }
+}

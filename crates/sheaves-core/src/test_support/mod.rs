@@ -3,13 +3,13 @@
 
 pub mod fixture;
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
 use crate::kimai::ServerError;
-use crate::transport::{Method, Request, Response, Transport};
+use crate::transport::{Request, Response, Transport};
 
 /// One response a [`StubTransport`] hands back.
 #[derive(Clone)]
@@ -128,48 +128,5 @@ impl Transport for Held {
                 .expect("the transport outlives its requests");
         }
         self.inner.send(request).await
-    }
-}
-
-/// Parks every request until the test releases it, so a drain can be caught with a
-/// request in flight, which is when the queue is free to be changed under it.
-pub struct GatedTransport {
-    arrived: AtomicUsize,
-    released: tokio::sync::watch::Sender<bool>,
-    body: String,
-}
-
-impl GatedTransport {
-    pub fn new(body: &str) -> Arc<Self> {
-        Arc::new(Self {
-            arrived: AtomicUsize::new(0),
-            released: tokio::sync::watch::channel(false).0,
-            body: body.to_string(),
-        })
-    }
-
-    pub fn arrived(&self) -> usize {
-        self.arrived.load(Ordering::SeqCst)
-    }
-
-    pub fn release_all(&self) {
-        self.released.send_replace(true);
-    }
-}
-
-#[async_trait]
-impl Transport for GatedTransport {
-    async fn send(&self, _request: Request) -> Result<Response, ServerError> {
-        self.arrived.fetch_add(1, Ordering::SeqCst);
-        let mut released = self.released.subscribe();
-        released
-            .wait_for(|released| *released)
-            .await
-            .expect("the transport outlives its requests");
-        Ok(Response {
-            status: 201,
-            headers: Vec::new(),
-            body: self.body.clone().into_bytes(),
-        })
     }
 }
