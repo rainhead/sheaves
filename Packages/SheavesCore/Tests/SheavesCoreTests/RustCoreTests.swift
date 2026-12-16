@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 import SheavesCore
 
@@ -79,5 +80,40 @@ struct RustCoreTests {
         )
         #expect(project.label == "Acme · Website")
         #expect(project.label == project.target(task: project.tasks[0]).projectLabel)
+    }
+
+    private func row(overlaps: Bool, ranOverADay: Bool, runToFix: EntryId?) -> TrackedEntry {
+        TrackedEntry(
+            id: .server(7), project: Reference(id: 1, name: "Online Store"),
+            task: Reference(id: 2, name: "Programming"), client: nil, notes: nil,
+            spentDate: .today(), bankedHours: 1, isRunning: false, timerStartedAt: nil,
+            isLocked: false, isBillable: true, isPending: false, updatedAt: Date(),
+            runs: [.server(7)], overlaps: overlaps, ranOverADay: ranOverADay,
+            runToFix: runToFix
+        )
+    }
+
+    @Test("says which problem a row has, and where Kimai fixes it")
+    func fixInKimai() {
+        let overlapping = row(overlaps: true, ranOverADay: false, runToFix: .server(7))
+        #expect(overlapping.warning == "Overlaps another timer")
+        #expect(
+            overlapping.fixInKimaiURL(server: "https://kimai.example/")
+                == URL(string: "https://kimai.example/en/timesheet/7/edit")
+        )
+        let both = row(overlaps: true, ranOverADay: true, runToFix: .server(7))
+        #expect(both.warning == "Overlaps another timer and ran longer than a day")
+        let long = row(overlaps: false, ranOverADay: true, runToFix: .server(7))
+        #expect(long.warning == "Ran longer than a day")
+    }
+
+    @Test("has nothing to fix on a sound row, or one not yet sent")
+    func nothingToFix() {
+        let sound = row(overlaps: false, ranOverADay: false, runToFix: nil)
+        #expect(sound.warning == nil)
+        #expect(sound.fixInKimaiURL(server: "https://kimai.example") == nil)
+        let unsent = row(overlaps: true, ranOverADay: false, runToFix: .local(UUID().uuidString))
+        #expect(unsent.warning != nil)
+        #expect(unsent.fixInKimaiURL(server: "https://kimai.example") == nil)
     }
 }

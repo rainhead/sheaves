@@ -68,6 +68,12 @@ struct EntryRow: View {
                 .disabled(entry.isLocked)
             Button("Delete…", role: .destructive, action: requestDelete)
                 .disabled(entry.isLocked)
+            if entry.warning != nil {
+                Divider()
+                Button("Fix in Kimai…", action: fixInKimai)
+                    .disabled(fixAddress == nil)
+                    .help(fixAddress == nil ? "Not yet sent to Kimai" : "Open this entry in Kimai")
+            }
         }
         // Without this the row reads as disconnected fragments: task, project,
         // notes, two status icons and a duration, with the icons explained only by
@@ -82,6 +88,7 @@ struct EntryRow: View {
             beginEditingNotes()
         }
         .accessibilityAction(named: "Delete", requestDelete)
+        .accessibilityAction(named: "Fix in Kimai") { fixInKimai() }
         .confirmationDialog(
             "Delete this time entry?",
             isPresented: $isConfirmingDelete,
@@ -122,6 +129,18 @@ struct EntryRow: View {
         } message: {
             Text("Starting on Today leaves \(entryDayLabel)’s time as it is.")
         }
+    }
+
+    /// Where Kimai's web pages edit the run to fix, or `nil` when the row needs no
+    /// fix or the run has not reached Kimai yet. The core decides both.
+    private var fixAddress: URL? {
+        guard let server = tracker.account?.server else { return nil }
+        return entry.fixInKimaiURL(server: server)
+    }
+
+    private func fixInKimai() {
+        guard let fixAddress else { return }
+        NSWorkspace.shared.open(fixAddress)
     }
 
     private var entryDayLabel: String {
@@ -172,6 +191,7 @@ struct EntryRow: View {
         if entry.isRunning { parts.append("timer running") }
         if entry.isPending { parts.append("waiting to sync") }
         if entry.isLocked { parts.append("locked, invoiced") }
+        if let warning = entry.warning { parts.append(warning.lowercased()) }
         return parts.joined(separator: ", ")
     }
 
@@ -238,6 +258,12 @@ struct EntryRow: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .help("Waiting to sync")
+            }
+            if let warning = entry.warning {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .help(fixAddress == nil ? "\(warning). Not yet sent to Kimai" : "\(warning). Use “Fix in Kimai…” in the row’s menu.")
             }
             if entry.isLocked {
                 Image(systemName: "lock.fill")
