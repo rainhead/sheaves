@@ -872,7 +872,8 @@ impl TimeTracker {
             .as_ref()
             .map(|peers| peers.machine().to_string())
             .unwrap_or_default();
-        let report = inner.queue.drain(&inner.client, &machine).await;
+        let zone = inner.state.lock().unwrap().zone.clone();
+        let report = inner.queue.drain(&inner.client, &machine, &zone).await;
         let pending = inner.queue.count() as u32;
         inner.update(|state| {
             adopt(state, &report.resolved);

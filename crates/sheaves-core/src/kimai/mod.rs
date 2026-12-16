@@ -43,6 +43,12 @@ pub const CREATE_ID_HEADER: &str = "X-Sheaves-Create-Id";
 /// when a stop found the entry's end no longer what the stop was decided from.
 pub const APPLIED_HEADER: &str = "X-Sheaves-Applied";
 
+/// The header on every answer the Sheaves plugin's changes endpoint gives, refusals
+/// included, with the value `1`. An answer without it came from something else,
+/// such as Kimai's router when the plugin isn't loaded, and says nothing about the
+/// change.
+pub const ENDPOINT_HEADER: &str = "X-Sheaves-Endpoint";
+
 /// What the changes endpoint did with a change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {

@@ -157,6 +157,8 @@ struct FakeState {
     next_id: i64,
     calls: Vec<FakeCall>,
     faults: Vec<Fault>,
+    /// Set to make the server answer as one without the Sheaves plugin.
+    plugin_missing: bool,
 }
 
 pub struct FakeKimai {
@@ -331,6 +333,13 @@ impl FakeKimai {
         });
     }
 
+    /// Makes the changes endpoint answer as Kimai's router does when the Sheaves
+    /// plugin isn't loaded: a bare 404, without the plugin's mark. `true` loads it
+    /// again.
+    pub fn set_plugin_loaded(&self, loaded: bool) {
+        self.state.lock().unwrap().plugin_missing = !loaded;
+    }
+
     fn zone_of(user: &FakeUser) -> TimeZone {
         TimeZone::get(&user.timezone).unwrap_or(TimeZone::UTC)
     }
@@ -381,7 +390,14 @@ impl FakeKimai {
         state.faults.retain(|fault| fault.remaining > 0);
         match fault {
             Some(FaultKind::Refuse(status)) => {
-                return Ok(reply(status, json!({"code": status, "message": "Refused"})));
+                let mut response = reply(status, json!({"code": status, "message": "Refused"}));
+                // A refusal by the plugin carries its mark, like any answer of it.
+                if call.path == "sheaves/changes" {
+                    response
+                        .headers
+                        .push((crate::kimai::ENDPOINT_HEADER.to_string(), "1".to_string()));
+                }
+                return Ok(response);
             }
             Some(FaultKind::Unreachable) => {
                 return Err(ServerError::Network {
@@ -487,7 +503,16 @@ impl FakeKimai {
                 Err(response) => response,
             },
             (Method::Post, ["timesheets"]) => self.create(state, user, call),
-            (Method::Post, ["sheaves", "changes"]) => self.change(state, user, call),
+            (Method::Post, ["sheaves", "changes"]) if state.plugin_missing => {
+                reply(404, json!({"code": 404, "message": "No route found"}))
+            }
+            (Method::Post, ["sheaves", "changes"]) => {
+                let mut response = self.change(state, user, call);
+                response
+                    .headers
+                    .push((crate::kimai::ENDPOINT_HEADER.to_string(), "1".to_string()));
+                response
+            }
             (Method::Post, ["tags"]) => {
                 let name = call.body["name"].as_str().unwrap_or_default().to_string();
                 if state.tags.contains(&name) {
@@ -651,10 +676,30 @@ impl FakeKimai {
             );
         };
         let id = id.to_lowercase();
-        let machine = call.body["machine"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
+        // As the plugin checks: the machine id is text of up to 16 lowercase letters
+        // and digits (empty is allowed), and the body holds exactly one change.
+        let Some(machine) = call.body["machine"].as_str().filter(|machine| {
+            machine.len() <= 16
+                && machine
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+        }) else {
+            return reply(
+                400,
+                json!({"code": 400, "message": "A change needs the id of the machine that sent it."}),
+            );
+        };
+        let machine = machine.to_string();
+        let kinds: Vec<&str> = ["create", "update", "stop", "delete"]
+            .into_iter()
+            .filter(|kind| call.body.get(*kind).is_some())
+            .collect();
+        if kinds.len() != 1 || !call.body[kinds[0]].is_object() {
+            return reply(
+                400,
+                json!({"code": 400, "message": "A change is exactly one of create, update, stop or delete."}),
+            );
+        }
         let object = |name: &str| call.body.get(name).filter(|fields| fields.is_object());
         let before = (state.timesheets.clone(), state.tags.clone());
         let response = if let Some(fields) = object("create") {
@@ -697,8 +742,13 @@ impl FakeKimai {
             );
         }
         let begin = fields["begin"].as_str().and_then(|text| parse(text, user));
+        // Absent, null and empty text all mean a running entry, as in the plugin.
+        let running = fields["end"].is_null() || fields["end"].as_str() == Some("");
+        if running {
+            fields["end"] = Value::Null;
+        }
         if let Some(begin) = begin.map(truncate)
-            && fields["end"].is_null()
+            && running
         {
             // The timer switch: a running entry begun at or before this create
             // ends where it begins; one begun after it means this create was
@@ -758,20 +808,35 @@ impl FakeKimai {
         response
     }
 
-    /// The entry a change names, or the response that refuses it: 404 for one
-    /// that doesn't exist, 403 for another user's.
+    /// The entry a change names, or the 404 that refuses it: the plugin answers
+    /// the same for one that doesn't exist, another user's, and no id at all.
     fn entry_named(
         &self,
         state: &FakeState,
         user: &FakeUser,
         fields: &Value,
     ) -> Result<FakeTimesheet, Response> {
-        match fields["timesheet"].as_i64() {
-            Some(id) => self.own(state, user, &id.to_string()),
-            None => Err(reply(
-                400,
-                json!({"code": 400, "message": "A change needs a timesheet."}),
-            )),
+        fields["timesheet"]
+            .as_i64()
+            .and_then(|id| state.timesheets.get(&id))
+            .filter(|entry| entry.user == user.id)
+            .cloned()
+            .ok_or_else(|| reply(404, json!({"code": 404, "message": "Not found"})))
+    }
+
+    /// For an update or a stop: the end it sets, or the 400 that refuses it. An
+    /// end that is null, empty or not a time is refused, since an entry is never
+    /// reopened.
+    fn end_set(user: &FakeUser, fields: &Value) -> Result<Option<Timestamp>, Response> {
+        let Some(end) = fields.get("end") else {
+            return Ok(None);
+        };
+        match end.as_str().and_then(|text| parse(text, user)) {
+            Some(end) => Ok(Some(end)),
+            None => Err(validation_failed(serde_json::Map::from_iter([(
+                "end".to_string(),
+                json!({"errors": ["The end is not a time."]}),
+            )]))),
         }
     }
 
@@ -840,6 +905,9 @@ impl FakeKimai {
         if has_change(&entry, id) {
             return self.already_applied(state, user, &entry);
         }
+        if let Err(response) = Self::end_set(user, fields) {
+            return response;
+        }
         self.apply_to_entry(state, user, &entry, fields.clone(), id, machine)
     }
 
@@ -859,13 +927,17 @@ impl FakeKimai {
         if has_change(&entry, id) {
             return self.already_applied(state, user, &entry);
         }
-        if entry.exported {
-            return reply(403, json!({"code": 403, "message": "Forbidden"}));
+        if fields.get("end").is_none() || fields.get("endWas").is_none() {
+            return reply(
+                400,
+                json!({"code": 400, "message": "A stop needs an end and the end it read."}),
+            );
         }
         // The stop was decided from an entry ending at `endWas` (null: running).
         // Instants are compared, not text.
         let end_was = match &fields["endWas"] {
             Value::Null => None,
+            Value::String(text) if text.is_empty() => None,
             value => match value.as_str().and_then(|text| parse(text, user)) {
                 Some(time) => Some(truncate(time)),
                 None => {
@@ -883,6 +955,11 @@ impl FakeKimai {
                 "conflict",
             );
         }
+        // The conflict check comes before the check for an invoiced entry, as in
+        // the plugin, where the latter is Kimai's own PATCH.
+        if let Err(response) = Self::end_set(user, fields) {
+            return response;
+        }
         self.apply_to_entry(
             state,
             user,
@@ -894,10 +971,11 @@ impl FakeKimai {
     }
 
     fn change_delete(&self, state: &mut FakeState, user: &FakeUser, fields: &Value) -> Response {
-        // An entry that is gone counts as deleted already.
+        // An entry that is gone counts as deleted already. Another user's entry is
+        // not gone: it is refused as not found, as one that isn't theirs always is.
         let gone = fields["timesheet"]
             .as_i64()
-            .is_some_and(|id| !state.timesheets.contains_key(&id));
+            .is_some_and(|id| id >= 1 && !state.timesheets.contains_key(&id));
         let no_content = |applied_text: &str| {
             applied(
                 Response {

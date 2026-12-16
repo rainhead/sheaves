@@ -12,7 +12,7 @@ use url::Url;
 use uuid::Uuid;
 
 use super::models::{Activity, Customer, Project, Timesheet, TimesheetConfig, User, format_time};
-use super::{APPLIED_HEADER, CREATE_ID_HEADER, Outcome};
+use super::{APPLIED_HEADER, CREATE_ID_HEADER, ENDPOINT_HEADER, Outcome};
 use crate::models::decode_described;
 use crate::transport::{Method, Request, Response, Transport, USER_AGENT, retry_after};
 
@@ -99,6 +99,14 @@ pub enum ServerError {
     Rejected { status: u16, message: String },
     #[error("The Kimai server returned an error ({status}). Try again shortly.")]
     Server { status: u16 },
+    /// An answer to the changes endpoint that the Sheaves plugin didn't give: a 404
+    /// from Kimai's router because the plugin isn't loaded, a proxy's page, anything
+    /// without the plugin's mark. It says nothing about the change, so the change
+    /// is kept and sent again.
+    #[error(
+        "The Kimai server doesn’t have the Sheaves plugin, or something in front of it answered instead."
+    )]
+    MissingPlugin,
     /// The response was not HTTP at all.
     #[error("The Kimai server returned something Sheaves couldn’t read.")]
     InvalidResponse,
@@ -119,6 +127,7 @@ impl ServerError {
             ServerError::RateLimited { .. }
             | ServerError::Server { .. }
             | ServerError::InvalidResponse
+            | ServerError::MissingPlugin
             | ServerError::Network { .. } => true,
             // Retrying cannot change a response shape, and for a queued write the
             // change already landed: only reading the reply failed.
@@ -431,17 +440,14 @@ impl KimaiClient {
             }
         }
         let request = self.json_request(CHANGES_PATH, Method::Post, &body)?;
-        let response = self.perform(request).await?;
+        let response = self.send_checked(request, true).await?;
+        // A success that doesn't say whether the change was applied is not the
+        // plugin's, whatever else it carries: the change stays queued.
         let outcome = match response.header(APPLIED_HEADER) {
             Some("yes") => Outcome::Now,
             Some("no") => Outcome::Before,
             Some("conflict") => Outcome::Conflict,
-            other => {
-                return Err(ServerError::Decoding {
-                    endpoint: CHANGES_PATH.to_string(),
-                    detail: format!("{APPLIED_HEADER} was {other:?}"),
-                });
-            }
+            _ => return Err(ServerError::MissingPlugin),
         };
         if matches!(change, Change::Delete { .. }) {
             return Ok((None, outcome));
@@ -578,9 +584,27 @@ impl KimaiClient {
     }
 
     async fn perform(&self, request: Request) -> Result<Response, ServerError> {
+        self.send_checked(request, false).await
+    }
+
+    /// Sends `request`, retrying what is safe to retry. With `from_plugin`, an
+    /// answer that lacks the Sheaves plugin's mark is [`ServerError::MissingPlugin`]
+    /// whatever its status (except those a proxy or Kimai's login legitimately
+    /// gives: 401, 429 and server errors, which keep their own meaning).
+    async fn send_checked(
+        &self,
+        request: Request,
+        from_plugin: bool,
+    ) -> Result<Response, ServerError> {
         let mut attempt = 0;
         loop {
             let response = self.transport.send(request.clone()).await?;
+            if from_plugin
+                && !matches!(response.status, 401 | 429 | 500..)
+                && response.header(ENDPOINT_HEADER) != Some("1")
+            {
+                return Err(ServerError::MissingPlugin);
+            }
             match response.status {
                 200..=299 => return Ok(response),
                 401 => return Err(ServerError::Unauthorized),

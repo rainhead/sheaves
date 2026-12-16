@@ -14,7 +14,7 @@ use crate::kimai::{
     Change, KimaiClient, NewTimesheet, Outcome, ServerError, Timesheet, TimesheetUpdate, fields,
 };
 use crate::test_support::fixture::{self, DESIGN, DEVELOPMENT, WEBSITE, at};
-use crate::transport::Transport;
+use crate::transport::{Method, Request, Response, Transport};
 
 const MACHINE: &str = "mac1";
 
@@ -493,4 +493,215 @@ fn unreadable_end_text_is_absent() {
         entry.sheaves_end().map(|(machine, _)| machine),
         Some("ab12".to_string())
     );
+}
+
+// MARK: Parity with the plugin's controller
+
+/// Posts `body` to the changes endpoint as the first user, as written, so a test
+/// can send what the client never would.
+async fn raw(setup: &Setup, body: serde_json::Value) -> Response {
+    raw_as(setup, crate::fake_kimai::FAKE_TOKEN, body).await
+}
+
+async fn raw_as(setup: &Setup, token: &str, body: serde_json::Value) -> Response {
+    setup
+        .fake
+        .send(Request {
+            method: Method::Post,
+            url: format!("{}/api/sheaves/changes", fixture::SERVER)
+                .parse()
+                .unwrap(),
+            headers: vec![("Authorization".to_string(), format!("Bearer {token}"))],
+            body: Some(serde_json::to_vec(&body).unwrap()),
+        })
+        .await
+        .unwrap()
+}
+
+fn id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+/// Every answer of the endpoint carries its mark, refusals included.
+#[tokio::test]
+async fn every_answer_carries_the_endpoint_mark() {
+    let setup = Setup::new();
+    let refused = raw(&setup, serde_json::json!({"id": "nonsense"})).await;
+    assert_eq!(refused.status, 400);
+    assert_eq!(refused.header(crate::kimai::ENDPOINT_HEADER), Some("1"));
+    let (entry, _) = setup.running_create(at(0.0)).await.unwrap();
+    let answered = raw(
+        &setup,
+        serde_json::json!({"id": id(), "machine": MACHINE, "delete": {"timesheet": entry.id}}),
+    )
+    .await;
+    assert_eq!(answered.status, 204);
+    assert_eq!(answered.header(crate::kimai::ENDPOINT_HEADER), Some("1"));
+}
+
+/// A change that names no machine is refused, and nothing is made.
+#[tokio::test]
+async fn a_change_without_a_machine_is_refused() {
+    let setup = Setup::new();
+    let response = raw(
+        &setup,
+        serde_json::json!({"id": id(), "create": {"project": WEBSITE, "activity": DEVELOPMENT,
+            "begin": "2026-12-15T17:00:00Z"}}),
+    )
+    .await;
+    assert_eq!(response.status, 400);
+    assert!(setup.fake.timesheets().is_empty());
+}
+
+/// A stop that doesn't say which end it read is refused, whatever else it has.
+#[tokio::test]
+async fn a_stop_without_end_was_is_refused() {
+    let setup = Setup::new();
+    let (running, _) = setup.running_create(at(0.0)).await.unwrap();
+    let response = raw(
+        &setup,
+        serde_json::json!({"id": id(), "machine": MACHINE,
+            "stop": {"timesheet": running.id, "end": "2026-12-15T18:00:00Z"}}),
+    )
+    .await;
+    assert_eq!(response.status, 400);
+    assert!(setup.fake.timesheet(running.id).unwrap().is_running());
+}
+
+/// A body with two changes in it is refused, and neither is applied.
+#[tokio::test]
+async fn a_body_with_two_kinds_of_change_is_refused() {
+    let setup = Setup::new();
+    let (running, _) = setup.running_create(at(0.0)).await.unwrap();
+    let response = raw(
+        &setup,
+        serde_json::json!({"id": id(), "machine": MACHINE,
+            "delete": {"timesheet": running.id},
+            "update": {"timesheet": running.id, "description": "x"}}),
+    )
+    .await;
+    assert_eq!(response.status, 400);
+    assert_eq!(setup.fake.timesheets().len(), 1);
+}
+
+/// Another user's entry is not found, for every kind of change, and is left
+/// alone. A delete is not answered as if the entry were gone.
+#[tokio::test]
+async fn another_users_entry_is_not_found_not_forbidden() {
+    let setup = Setup::new();
+    setup.fake.add_user(crate::fake_kimai::FakeUser {
+        id: 3,
+        username: "other".to_string(),
+        alias: None,
+        timezone: fixture::ZONE.to_string(),
+        preferences: Vec::new(),
+        token: "other-token".to_string(),
+    });
+    let (running, _) = setup.running_create(at(0.0)).await.unwrap();
+    for body in [
+        serde_json::json!({"update": {"timesheet": running.id, "description": "x"}}),
+        serde_json::json!({"stop": {"timesheet": running.id, "end": "2026-12-15T18:00:00Z",
+            "endWas": null}}),
+        serde_json::json!({"delete": {"timesheet": running.id}}),
+    ] {
+        let mut body = body;
+        body["id"] = id().into();
+        body["machine"] = MACHINE.into();
+        let response = raw_as(&setup, "other-token", body.clone()).await;
+        assert_eq!(response.status, 404, "{body}");
+    }
+    assert!(setup.fake.timesheet(running.id).unwrap().is_running());
+}
+
+/// A delete of an entry that exists nowhere is done before (204, `no`).
+#[tokio::test]
+async fn a_delete_of_a_missing_entry_is_done_before() {
+    let setup = Setup::new();
+    let response = raw(
+        &setup,
+        serde_json::json!({"id": id(), "machine": MACHINE, "delete": {"timesheet": 999}}),
+    )
+    .await;
+    assert_eq!(response.status, 204);
+    assert_eq!(response.header(crate::kimai::APPLIED_HEADER), Some("no"));
+}
+
+/// An invoiced entry is refused a stop whose end changed since as a conflict,
+/// not as forbidden: the conflict check comes first.
+#[tokio::test]
+async fn a_conflict_is_answered_before_an_invoiced_entry_is_refused() {
+    let setup = Setup::new();
+    let (entry, _) = setup
+        .create(Uuid::new_v4(), at(0.0), Some(at(60.0)), &[])
+        .await
+        .unwrap();
+    setup.fake.edit(entry.id, |entry| entry.exported = true);
+
+    let (_, outcome) = send(&setup, Uuid::new_v4(), &stop(entry.id, at(30.0), None))
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, Outcome::Conflict);
+}
+
+/// A create whose end is empty text starts a running timer, as one without an end.
+#[tokio::test]
+async fn a_create_with_an_empty_end_is_running() {
+    let setup = Setup::new();
+    for end in [serde_json::json!(""), serde_json::json!(null)] {
+        let response = raw(
+            &setup,
+            serde_json::json!({"id": id(), "machine": MACHINE,
+                "create": {"project": WEBSITE, "activity": DEVELOPMENT,
+                    "begin": "2026-12-15T17:00:00Z", "end": end}}),
+        )
+        .await;
+        assert_eq!(response.status, 200, "{end}");
+    }
+    assert!(
+        setup
+            .fake
+            .timesheets()
+            .iter()
+            .any(|entry| entry.is_running())
+    );
+}
+
+/// An update or a stop whose end is null or empty is refused: an entry is never
+/// reopened, and the entry stays as it was.
+#[tokio::test]
+async fn an_update_or_stop_with_an_empty_end_is_refused() {
+    let setup = Setup::new();
+    let (entry, _) = setup
+        .create(Uuid::new_v4(), at(0.0), Some(at(60.0)), &[])
+        .await
+        .unwrap();
+    for end in [serde_json::json!(null), serde_json::json!("")] {
+        for body in [
+            serde_json::json!({"update": {"timesheet": entry.id, "end": end}}),
+            serde_json::json!({"stop": {"timesheet": entry.id, "end": end,
+                "endWas": "2026-12-15T18:00:00Z"}}),
+        ] {
+            let mut body = body;
+            body["id"] = id().into();
+            body["machine"] = MACHINE.into();
+            let response = raw(&setup, body.clone()).await;
+            assert_eq!(response.status, 400, "{body}");
+        }
+    }
+    assert_eq!(setup.fake.timesheet(entry.id).unwrap().end, Some(at(60.0)));
+}
+
+/// With the plugin not loaded the server answers the endpoint with a bare 404,
+/// which the client must not take for a missing entry.
+#[tokio::test]
+async fn without_the_plugin_the_client_gets_missing_plugin() {
+    let setup = Setup::new();
+    setup.fake.set_plugin_loaded(false);
+    let error = setup
+        .running_create(at(0.0))
+        .await
+        .expect_err("no plugin, no create");
+    assert_eq!(error, ServerError::MissingPlugin);
+    assert!(error.is_transient());
 }

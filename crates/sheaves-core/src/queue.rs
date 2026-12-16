@@ -16,9 +16,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::calendar_date::CalendarDate;
 use crate::clock::Clock;
 use crate::kimai::{
     Change, KimaiClient, NewTimesheet, Outcome, ServerError, Timesheet, TimesheetUpdate,
@@ -373,6 +375,12 @@ impl MutationQueue {
             if state.pending[index].attempted_at.is_some() {
                 return;
             }
+            // The user also moved its start after queueing it. Folded in, the end
+            // could land before the start the update then sets, which Kimai
+            // refuses. The stop stays a change of its own, after the update.
+            if moves_begin(&state.pending, local) {
+                return;
+            }
             let Mutation::Create {
                 begin,
                 end: current,
@@ -394,7 +402,10 @@ impl MutationQueue {
     /// Sends queued mutations to the server in order, stopping at the first
     /// retryable failure. `machine` is this machine's id, which the server
     /// records as the one that set any end these changes set.
-    pub async fn drain(&self, client: &KimaiClient, machine: &str) -> DrainReport {
+    ///
+    /// `zone` is the account's time zone, which says what counts as one day when a
+    /// stop looks for the timer that replaced the one it was meant to end.
+    pub async fn drain(&self, client: &KimaiClient, machine: &str, zone: &TimeZone) -> DrainReport {
         // The loop awaits the network, so a second caller can arrive partway
         // through. Two drains would read the same first mutation, send it twice, and
         // then each remove one, duplicating a mutation and losing its successor.
@@ -457,7 +468,7 @@ impl MutationQueue {
                 }
                 Mutation::Stop { id, stopped_at } => {
                     match self
-                        .deliver_stop(&head, *id, *stopped_at, client, machine)
+                        .deliver_stop(&head, *id, *stopped_at, client, machine, zone)
                         .await
                     {
                         Ok(()) => {
@@ -548,6 +559,12 @@ impl MutationQueue {
                 }
                 _ => {}
             }
+        }
+        // A stop the user made before moving the create's start can't be folded
+        // in: it could end the entry before the start the update sets. It stays
+        // queued and is sent after the create.
+        if moves_begin(&state.pending, local) {
+            stopped = None;
         }
         (deleted, stopped)
     }
@@ -649,16 +666,21 @@ impl MutationQueue {
         stopped_at: Timestamp,
         client: &KimaiClient,
         machine: &str,
+        zone: &TimeZone,
     ) -> Result<(), ServerError> {
         let server_id = self.server_id(id).ok_or(ServerError::NotFound)?;
         let stopped_at = whole_second(stopped_at);
         let mut decided = head.sent_stop.clone();
         for _ in 0..MAX_DECISIONS {
+            let mut replayed = false;
             let stop = match decided.take() {
-                Some(stop) => stop,
+                Some(stop) => {
+                    replayed = true;
+                    stop
+                }
                 None => {
                     let Some(stop) = self
-                        .decide_stop(server_id, stopped_at, client, machine)
+                        .decide_stop(server_id, stopped_at, client, machine, zone)
                         .await?
                     else {
                         return Ok(());
@@ -691,6 +713,18 @@ impl MutationQueue {
                     log::info!("not stopping entry {}: it was deleted", stop.timesheet);
                     return Ok(());
                 }
+                // The server now refuses a stop it never saw, though it was decided
+                // from a good reading: the entry's start moved past the stop's end,
+                // say. Decided again from the entry as it is, it takes the rules
+                // for that. A stop decided just now and refused is the user's
+                // problem, and is dropped.
+                Err(ServerError::Rejected { status: 400, .. }) if replayed => {
+                    log::info!(
+                        "the server refused the recorded stop of entry {}; deciding again",
+                        stop.timesheet
+                    );
+                    self.record_stop(head, None);
+                }
                 Err(error) => return landed::<()>(Err(error)),
             }
         }
@@ -708,6 +742,7 @@ impl MutationQueue {
         stopped_at: Timestamp,
         client: &KimaiClient,
         machine: &str,
+        zone: &TimeZone,
     ) -> Result<Option<SentStop>, ServerError> {
         let timesheet = match client.timesheet(server_id).await {
             Ok(timesheet) => timesheet,
@@ -727,7 +762,11 @@ impl MutationQueue {
             Some(end)
                 if timesheet
                     .sheaves_end()
-                    .is_some_and(|(by, set)| by == machine && set == end) =>
+                    // A machine with no id never claims an end, and an end recorded
+                    // without one is nobody's in particular.
+                    .is_some_and(|(by, set)| {
+                        !machine.is_empty() && !by.is_empty() && by == machine && set == end
+                    }) =>
             {
                 // Ended by this machine through the server: by an earlier stop, or
                 // by a create saved already ended at the start of a later timer.
@@ -744,7 +783,11 @@ impl MutationQueue {
                     .map_err(kept_for_later)?
                     .iter()
                     .find(|running| {
-                        running.project.id == timesheet.project.id
+                        // The same day, so that an independent timer started
+                        // later for the same work isn't ended by a stale stop.
+                        CalendarDate::of(running.begin, zone)
+                            == CalendarDate::of(timesheet.begin, zone)
+                            && running.project.id == timesheet.project.id
                             && running.activity.id == timesheet.activity.id
                             && running.description == timesheet.description
                             && !running.exported
@@ -836,6 +879,16 @@ impl MutationQueue {
             log::error!("could not save the queue: {error}");
         }
     }
+}
+
+/// Whether an update queued for the create `local` sets its start.
+fn moves_begin(pending: &[Queued], local: Uuid) -> bool {
+    pending.iter().any(|queued| {
+        matches!(
+            &queued.mutation,
+            Mutation::Update { id, begin: Some(_), .. } if *id == EntryId::Local(local)
+        )
+    })
 }
 
 /// Where to end `running`, which is still running, for a stop the user made at

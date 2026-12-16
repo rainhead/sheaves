@@ -38,7 +38,7 @@ use sheaves_core::kimai::{
     Change, Credentials, KimaiClient, NewTimesheet, Outcome, ServerError, Timesheet,
     TimesheetQuery, TimesheetUpdate, fields,
 };
-use sheaves_core::transport::{HttpTransport, Transport};
+use sheaves_core::transport::{HttpTransport, Method, Request, Transport};
 
 const LOGGED: &str = "logged";
 /// The machine id the scenarios send as, and another machine's.
@@ -374,6 +374,125 @@ contract!(a_stop_of_an_entry_ended_meanwhile_conflicts);
 contract!(an_update_applies_once);
 contract!(a_delete_sent_twice_is_done_once);
 contract!(an_invoiced_entry_refuses_every_change);
+contract!(a_refused_update_leaves_no_id_behind);
+contract!(a_create_whose_entry_was_deleted_makes_a_new_one_when_sent_again);
+
+/// A request to Kimai's own API as a real server's account, for the calls the
+/// client has no method for.
+async fn kimai_patch(world: &World, path: &str, body: &str) -> serde_json::Value {
+    let sweep = world
+        ._sweep
+        .as_ref()
+        .expect("only a real server is asked this");
+    let url = format!("{}/api/{path}", sweep.server.trim_end_matches('/'));
+    let response = HttpTransport::new()
+        .send(Request {
+            method: Method::Patch,
+            url: url.parse().unwrap(),
+            headers: vec![
+                (
+                    "Authorization".to_string(),
+                    format!("Bearer {}", sweep.token),
+                ),
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Accept".to_string(), "application/json".to_string()),
+            ],
+            body: Some(body.as_bytes().to_vec()),
+        })
+        .await
+        .unwrap_or_else(|error| panic!("{path}: {error}"));
+    assert_eq!(response.status, 200, "{path}");
+    serde_json::from_slice(&response.body).expect("Kimai answers with JSON")
+}
+
+/// Kimai's restart and duplicate copy every custom field of the entry. The copy
+/// is a different entry that no change of Sheaves' made, so it must carry none of
+/// the fields that name changes and ends: otherwise a create id on the copy would
+/// make a later create with that id find the copy and not make its own entry.
+/// Only a real server has the plugin's subscriber that clears them.
+#[tokio::test]
+async fn a_restarted_or_duplicated_entry_carries_none_of_sheaves_fields() {
+    let Some(world) = World::real().await else {
+        eprintln!("no SHEAVES_CONTRACT_SERVER: skipped");
+        return;
+    };
+    let (source, _) = world
+        .create(Uuid::new_v4(), world.at(9, 0), Some(world.at(10, 0)), &[])
+        .await
+        .unwrap();
+    world
+        .change(
+            Uuid::new_v4(),
+            &Change::Update {
+                timesheet: source.id,
+                update: TimesheetUpdate {
+                    description: Some("Source"),
+                    ..TimesheetUpdate::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
+    world
+        .client
+        .set_meta(source.id, fields::PRESENCE, "the mac")
+        .await
+        .unwrap();
+    let source = world.read(source.id).await;
+    let names = [
+        fields::CREATE_ID,
+        fields::CHANGES,
+        fields::END,
+        fields::PRESENCE,
+    ];
+    // Without all four on the source the check below would prove nothing.
+    for name in names {
+        assert!(source.meta(name).is_some(), "the source has no {name}");
+    }
+
+    let restarted = kimai_patch(
+        &world,
+        &format!("timesheets/{}/restart", source.id),
+        r#"{"copy":"all"}"#,
+    )
+    .await["id"]
+        .as_i64()
+        .expect("the restart's id");
+    let duplicated = kimai_patch(&world, &format!("timesheets/{}/duplicate", source.id), "{}")
+        .await["id"]
+        .as_i64()
+        .expect("the duplicate's id");
+
+    // Read both, then clean up whatever happens: the restart is running, and
+    // began now, which is not on the day the sweep clears.
+    let restarted_entry = world.read(restarted).await;
+    let duplicated_entry = world.read(duplicated).await;
+    if restarted_entry.end.is_none() {
+        let end = restarted_entry.begin + jiff::SignedDuration::from_secs(1);
+        let _ = world
+            .client
+            .update_timesheet(
+                restarted,
+                &TimesheetUpdate {
+                    end: Some(end),
+                    ..TimesheetUpdate::default()
+                },
+            )
+            .await;
+    }
+    for id in [restarted, duplicated] {
+        world.client.delete_timesheet(id).await.unwrap();
+    }
+
+    for (what, entry) in [
+        ("restart", restarted_entry),
+        ("duplicate", duplicated_entry),
+    ] {
+        for name in names {
+            assert_eq!(entry.meta(name), None, "the {what} carries {name}");
+        }
+    }
+}
 
 /// Only a real server has the lock the plugin takes on the user's row, so only a
 /// real server can show that it holds.
@@ -763,5 +882,66 @@ mod scenarios {
             assert_eq!(result.unwrap_err(), ServerError::Forbidden);
         }
         assert!(world.read(running.id).await.end.is_none());
+    }
+
+    /// An update Kimai refuses (an end before the begin) is refused again when
+    /// sent again, and leaves no id behind: the same id with a valid body then
+    /// applies.
+    pub async fn a_refused_update_leaves_no_id_behind(world: &World) {
+        let (entry, _) = world
+            .create(Uuid::new_v4(), world.at(9, 0), Some(world.at(10, 0)), &[])
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let refused = Change::Update {
+            timesheet: entry.id,
+            update: TimesheetUpdate {
+                end: Some(world.at(8, 0)),
+                ..TimesheetUpdate::default()
+            },
+        };
+        let valid = Change::Update {
+            timesheet: entry.id,
+            update: TimesheetUpdate {
+                end: Some(world.at(11, 0)),
+                ..TimesheetUpdate::default()
+            },
+        };
+
+        for _ in 0..2 {
+            let result = world.change(id, &refused).await;
+            assert!(
+                matches!(result, Err(ServerError::Rejected { status: 400, .. })),
+                "{result:?}"
+            );
+        }
+        let (updated, outcome) = world.change(id, &valid).await.unwrap();
+
+        assert_eq!(outcome, Outcome::Now);
+        assert_eq!(updated.unwrap().end, Some(world.at(11, 0)));
+        assert_eq!(world.read(entry.id).await.end, Some(world.at(11, 0)));
+    }
+
+    /// The accepted gap in the design: a create is remembered by the entry it
+    /// made. If the user deleted that entry and the create is sent again, nothing
+    /// remembers it, and a new entry is made. (The queue avoids it by sending a
+    /// create that was deleted since already ended, and the queued delete then
+    /// removes it.)
+    pub async fn a_create_whose_entry_was_deleted_makes_a_new_one_when_sent_again(world: &World) {
+        let id = Uuid::new_v4();
+        let (first, _) = world
+            .create(id, world.at(9, 0), Some(world.at(10, 0)), &[])
+            .await
+            .unwrap();
+        world.client.delete_timesheet(first.id).await.unwrap();
+
+        let (second, outcome) = world
+            .create(id, world.at(9, 0), Some(world.at(10, 0)), &[])
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, Outcome::Now);
+        assert_ne!(second.id, first.id);
+        assert_eq!(world.entries().await.len(), 1);
     }
 }

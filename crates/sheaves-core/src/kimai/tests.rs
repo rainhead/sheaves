@@ -1045,3 +1045,57 @@ mod errors_and_retries {
         assert!(!ServerError::NotFound.is_transient());
     }
 }
+
+mod answers_that_are_not_the_plugins {
+    use super::*;
+
+    async fn delete_with(scripted: Scripted) -> Result<(Option<Timesheet>, Outcome), ServerError> {
+        let transport = StubTransport::new(vec![scripted]);
+        client(&transport)
+            .apply_change(Uuid::new_v4(), "ab12", &Change::Delete { timesheet: 4 })
+            .await
+    }
+
+    /// Kimai's router answers 404 when the plugin isn't loaded. That is not a
+    /// missing entry, and a queue that took it for one would drop the change.
+    #[tokio::test]
+    async fn a_bare_404_is_a_missing_plugin_not_a_missing_entry() {
+        let error = delete_with(Scripted::status(404, "{}")).await.unwrap_err();
+        assert_eq!(error, ServerError::MissingPlugin);
+        assert!(error.is_transient());
+    }
+
+    /// The same for a refusal, a success or a proxy's page, without the mark.
+    #[tokio::test]
+    async fn any_answer_without_the_mark_is_a_missing_plugin() {
+        for status in [200, 204, 400, 403, 404] {
+            let scripted = Scripted::status(status, "{}").with_header("X-Sheaves-Applied", "yes");
+            assert_eq!(
+                delete_with(scripted).await.unwrap_err(),
+                ServerError::MissingPlugin,
+                "{status}"
+            );
+        }
+    }
+
+    /// With the mark, a 404 is the plugin saying the entry isn't there.
+    #[tokio::test]
+    async fn a_marked_404_is_a_missing_entry() {
+        let scripted = Scripted::status(404, "{}").with_header("X-Sheaves-Endpoint", "1");
+        assert_eq!(
+            delete_with(scripted).await.unwrap_err(),
+            ServerError::NotFound
+        );
+    }
+
+    /// A success from the plugin that doesn't say whether it applied the change
+    /// can't be taken for applied, for any kind of change.
+    #[tokio::test]
+    async fn a_marked_success_without_the_applied_header_is_kept() {
+        let scripted = Scripted::status(204, "").with_header("X-Sheaves-Endpoint", "1");
+        assert_eq!(
+            delete_with(scripted).await.unwrap_err(),
+            ServerError::MissingPlugin
+        );
+    }
+}

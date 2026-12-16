@@ -44,7 +44,9 @@ impl Harness {
     }
 
     async fn drain(&self) -> DrainReport {
-        self.queue.drain(&self.client, MACHINE).await
+        self.queue
+            .drain(&self.client, MACHINE, &fixture::zone())
+            .await
     }
 
     fn insert(&self, target: &TimerTarget, begin: Timestamp, end: Option<Timestamp>) -> i64 {
@@ -1194,7 +1196,10 @@ mod once {
         });
         let client = KimaiClient::new(Some(fixture::credentials()), meddler, 0.0);
 
-        let report = harness.queue.drain(&client, MACHINE).await;
+        let report = harness
+            .queue
+            .drain(&client, MACHINE, &fixture::zone())
+            .await;
         assert!(report.stopped_with.is_some());
         assert_eq!(harness.queue.count(), 1);
         assert_eq!(stops_sent(&harness).len(), MAX_DECISIONS);
@@ -1302,5 +1307,227 @@ mod once {
         let queue = MutationQueue::open(&path, fixture::clock(at(0.0)));
 
         assert_eq!(queue.count(), 1);
+    }
+}
+
+/// What the drain does with answers that aren't the plugin's, and the decisions
+/// a stop makes again when the server refuses or the entry has moved on.
+mod after_review {
+    use super::*;
+
+    fn update_of(id: i64, begin: Timestamp) -> Mutation {
+        Mutation::Update {
+            id: EntryId::Server(id),
+            notes: Some("Changed".to_string()),
+            target: None,
+            begin: Some(begin),
+            end: None,
+        }
+    }
+
+    /// The server has no Sheaves plugin, so Kimai's router answers every call to
+    /// the endpoint with a bare 404. Whatever the user queued (a create, a stop,
+    /// an update, a delete) stays queued, and goes through once the plugin is
+    /// back. A 404 must not be read as "the entry is gone", nor a create as
+    /// refused.
+    #[tokio::test]
+    async fn every_kind_of_change_is_kept_while_the_plugin_is_missing() {
+        for kind in ["create", "stop", "update", "delete"] {
+            let harness = Harness::new();
+            let id = harness.insert(&website_development(), at(0.0), None);
+            let mutation = match kind {
+                "create" => create(Uuid::new_v4(), at(30.0), None),
+                "stop" => Mutation::Stop {
+                    id: EntryId::Server(id),
+                    stopped_at: at(45.0),
+                },
+                "update" => update_of(id, at(5.0)),
+                _ => Mutation::Delete {
+                    id: EntryId::Server(id),
+                },
+            };
+            harness.queue.enqueue(mutation);
+            harness.fake.set_plugin_loaded(false);
+
+            let report = harness.drain().await;
+
+            assert_eq!(
+                report.stopped_with,
+                Some(ServerError::MissingPlugin),
+                "{kind}"
+            );
+            assert!(report.discarded.is_empty(), "{kind}");
+            assert_eq!(harness.queue.count(), 1, "{kind}");
+
+            harness.fake.set_plugin_loaded(true);
+            let report = harness.drain().await;
+
+            assert_eq!(report.applied, 1, "{kind}");
+            assert!(harness.queue.is_empty(), "{kind}");
+        }
+    }
+
+    /// The Mac decided to end the entry at 10:00 and the send was lost before it
+    /// landed. Meanwhile the entry's start was moved to 10:01. The server refuses
+    /// the recorded stop, since it would end before the start. The queue must not
+    /// drop the user's stop: it decides again, and the two-minute rule ends the
+    /// entry where it begins.
+    #[tokio::test]
+    async fn a_recorded_stop_the_server_now_refuses_is_decided_again() {
+        let harness = Harness::new();
+        let id = harness.insert(&website_development(), at(0.0), None);
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Server(id),
+            stopped_at: at(60.0),
+        });
+        harness
+            .fake
+            .fault(Method::Post, "sheaves/changes", FaultKind::Unreachable, 1);
+        let first = harness.drain().await;
+        assert!(first.stopped_with.is_some());
+        harness.fake.edit(id, |entry| entry.begin = at(61.0));
+
+        let report = harness.drain().await;
+
+        assert!(report.discarded.is_empty(), "{:?}", report.discarded);
+        assert!(harness.queue.is_empty());
+        assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(61.0)));
+    }
+
+    /// A stop that the server refuses the first time it is decided is the user's
+    /// problem, and is dropped, as before.
+    #[tokio::test]
+    async fn a_stop_refused_the_first_time_is_dropped() {
+        let harness = Harness::new();
+        let id = harness.insert(&website_development(), at(0.0), None);
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Server(id),
+            stopped_at: at(60.0),
+        });
+        harness
+            .fake
+            .fault(Method::Post, "sheaves/changes", FaultKind::Refuse(400), 1);
+
+        let report = harness.drain().await;
+
+        assert_eq!(report.discarded.len(), 1);
+        assert!(harness.queue.is_empty());
+    }
+
+    /// Monday's entry was ended on another machine. An independent timer for the
+    /// same project, activity and notes began on Tuesday and still runs. A stop
+    /// of Monday's entry that reaches the server late, on Tuesday, looks for the
+    /// run a trim started in the same row, and must not take Tuesday's timer for
+    /// it.
+    #[tokio::test]
+    async fn a_stale_stop_leaves_the_next_days_timer_running() {
+        let harness = Harness::new();
+        let monday = harness.insert(&website_development(), at(0.0), Some(at(60.0)));
+        let tuesday = harness.insert(&website_development(), at(24.0 * 60.0), None);
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Server(monday),
+            stopped_at: at(24.0 * 60.0 + 30.0),
+        });
+
+        harness.drain().await;
+
+        assert_eq!(harness.fake.timesheet(monday).unwrap().end, Some(at(60.0)));
+        assert!(harness.fake.timesheet(tuesday).unwrap().is_running());
+        assert!(harness.queue.is_empty());
+    }
+
+    /// The user started offline at 09:00, set the timer to 30 minutes at 10:00
+    /// (which moves its start to 09:30), then stopped it a minute before that
+    /// start. The stop must not be folded into the create: the entry would then
+    /// end before the start the update sets, and the server would refuse the
+    /// update. It is queued as a stop of its own, and ends the entry where it
+    /// begins.
+    #[tokio::test]
+    async fn a_stop_is_not_folded_into_a_create_whose_start_moves_later() {
+        let harness = Harness::new();
+        let local = Uuid::new_v4();
+        harness.queue.enqueue(create(local, at(0.0), None));
+        harness.queue.enqueue(Mutation::Update {
+            id: EntryId::Local(local),
+            notes: None,
+            target: None,
+            begin: Some(at(30.0)),
+            end: None,
+        });
+
+        assert!(!harness.queue.amend_create(local, at(29.0)));
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Local(local),
+            stopped_at: at(29.0),
+        });
+        harness.server_clock.set(at(120.0));
+        let report = harness.drain().await;
+
+        assert!(report.discarded.is_empty(), "{:?}", report.discarded);
+        assert!(harness.queue.is_empty());
+        let entry = harness.fake.timesheet(report.resolved[&local]).unwrap();
+        assert_eq!(entry.begin, at(30.0));
+        assert_eq!(entry.end, Some(at(30.0)));
+    }
+
+    /// The same, when the stop was queued without trying to fold it: the create
+    /// is not posted already ended before the start the update sets.
+    #[tokio::test]
+    async fn the_create_ignores_a_queued_stop_when_its_start_moves_later() {
+        let harness = Harness::new();
+        let local = Uuid::new_v4();
+        harness.queue.enqueue(create(local, at(0.0), None));
+        harness.queue.enqueue(Mutation::Update {
+            id: EntryId::Local(local),
+            notes: None,
+            target: None,
+            begin: Some(at(30.0)),
+            end: None,
+        });
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Local(local),
+            stopped_at: at(29.0),
+        });
+
+        let report = harness.drain().await;
+
+        let created = harness.fake.creates();
+        assert!(created[0].body["end"].is_null());
+        assert!(report.discarded.is_empty(), "{:?}", report.discarded);
+        let entry = harness.fake.timesheet(report.resolved[&local]).unwrap();
+        assert_eq!(entry.end, Some(at(30.0)));
+    }
+
+    /// A machine with no id sends changes whose ends the server records under
+    /// the empty id. An end recorded that way is nobody's in particular, so a
+    /// stop from a machine with no id does not take it for its own and move it.
+    #[tokio::test]
+    async fn an_end_recorded_with_no_machine_is_never_claimed() {
+        let harness = Harness::new();
+        let id = harness.insert(&website_development(), at(0.0), None);
+        harness
+            .client
+            .apply_change(
+                Uuid::new_v4(),
+                "",
+                &Change::Stop {
+                    timesheet: id,
+                    end: at(60.0),
+                    end_was: None,
+                },
+            )
+            .await
+            .unwrap();
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Server(id),
+            stopped_at: at(30.0),
+        });
+
+        harness
+            .queue
+            .drain(&harness.client, "", &fixture::zone())
+            .await;
+
+        assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(60.0)));
     }
 }

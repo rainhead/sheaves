@@ -24,6 +24,23 @@ use crate::transport::{Method, Request, Response, Transport};
 
 /// A fake server whose clock is the second value, which a test moves to say what
 /// time the server thinks it is.
+/// Waits until `ready` holds, and fails the test, naming `what`, if it doesn't
+/// within five seconds. A test that waits on an event it staged would otherwise
+/// hang the whole run when the event never comes.
+async fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let waiting = async {
+        while !ready() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    };
+    if tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+        .await
+        .is_err()
+    {
+        panic!("timed out after 5 seconds waiting for {what}");
+    }
+}
+
 fn server() -> (Arc<FakeKimai>, Arc<ManualClock>) {
     let clock = fixture::clock(at(0.0));
     (fixture::server(clock.clone()), clock)
@@ -407,17 +424,16 @@ mod syncing {
             let tracker = mac.tracker.clone();
             tokio::spawn(async move { tracker.sync().await })
         };
-        while held.held() == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
+        wait_for("the held request to arrive", || held.held() > 0).await;
         let starting = {
             let tracker = mac.tracker.clone();
             tokio::spawn(async move { tracker.start(&website_development(), None).await })
         };
         // The start shows at once, and then waits its turn behind the sync.
-        while mac.tracker.state().running_entry().is_none() {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
+        wait_for("the started timer to show", || {
+            mac.tracker.state().running_entry().is_some()
+        })
+        .await;
         held.release();
         syncing.await.unwrap();
         starting.await.unwrap();
@@ -1991,9 +2007,7 @@ mod disconnecting {
             let tracker = mac.tracker.clone();
             tokio::spawn(async move { tracker.sync().await })
         };
-        while held.held() == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
+        wait_for("the held request to arrive", || held.held() > 0).await;
         let disconnecting = {
             let tracker = mac.tracker.clone();
             tokio::spawn(async move { tracker.disconnect().await })
@@ -2063,9 +2077,7 @@ mod abandoned_calls {
                     .await
             })
         };
-        while held.held() == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
+        wait_for("the held request to arrive", || held.held() > 0).await;
         connecting.abort();
         let _ = connecting.await;
         held.release();
@@ -2092,9 +2104,7 @@ mod abandoned_calls {
             let tracker = mac.tracker.clone();
             tokio::spawn(async move { tracker.sync().await })
         };
-        while held.held() == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
+        wait_for("the held request to arrive", || held.held() > 0).await;
         syncing.abort();
         let _ = syncing.await;
         held.release();
@@ -2118,17 +2128,16 @@ mod answers_that_arrive_late {
             let tracker = mac.tracker.clone();
             tokio::spawn(async move { tracker.sync().await })
         };
-        while held.held() == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
+        wait_for("the held request to arrive", || held.held() > 0).await;
         let day = today().adding_days(-1);
         let moving = {
             let tracker = mac.tracker.clone();
             tokio::spawn(async move { tracker.select_day(day).await })
         };
-        while mac.tracker.state().day != day {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
+        wait_for("the selected day to show", || {
+            mac.tracker.state().day == day
+        })
+        .await;
         // Its sync is queued behind the parked one; leave it out of the picture.
         moving.abort();
         let _ = moving.await;
@@ -2206,9 +2215,7 @@ mod answers_that_arrive_late {
                     .await
             })
         };
-        while held.held() == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
+        wait_for("the held request to arrive", || held.held() > 0).await;
         mac.tracker
             .inner
             .client
@@ -2235,9 +2242,7 @@ mod answers_that_arrive_late {
             let tracker = mac.tracker.clone();
             tokio::spawn(async move { tracker.connect(fixture::credentials(), false).await })
         };
-        while held.held() == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
+        wait_for("the held request to arrive", || held.held() > 0).await;
         connecting.abort();
         let _ = connecting.await;
         held.release();
@@ -3092,9 +3097,7 @@ mod resolving_an_absence {
                     .await
             })
         };
-        while held.held() == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
+        wait_for("the held request to arrive", || held.held() > 0).await;
         let queued = mac.queue().pending();
         held.release();
         resolving.await.unwrap();
