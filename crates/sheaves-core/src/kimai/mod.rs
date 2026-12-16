@@ -25,7 +25,7 @@ pub mod fields {
     /// The local id the app gave an entry before the server had one. The plugin
     /// fills it from the `X-Sheaves-Create-Id` request header.
     pub const CREATE_ID: &str = "sheaves_create_id";
-    /// The ids of the last 20 updates and stops the changes endpoint applied to
+    /// The ids of the last 100 updates and stops the changes endpoint applied to
     /// the entry, as a JSON array, oldest first. Only the server reads it.
     pub const CHANGES: &str = "sheaves_changes";
     /// Who set the entry's end, as `{"machine": "ab12", "end": "<UTC instant>"}`;

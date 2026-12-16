@@ -116,6 +116,80 @@ impl Drop for Sweep {
     }
 }
 
+/// Entries a scenario made outside the day the sweep clears (a restart begins
+/// now). Dropped, it ends the ones still running and then deletes them all, even
+/// while an assertion is unwinding. Declare it after the `World`, so it is
+/// dropped first, before the next scenario can take the server.
+struct Copies {
+    server: String,
+    token: String,
+    ids: Vec<i64>,
+}
+
+impl Copies {
+    fn of(world: &World) -> Self {
+        let sweep = world
+            ._sweep
+            .as_ref()
+            .expect("copies are only made on a real server");
+        Self {
+            server: sweep.server.clone(),
+            token: sweep.token.clone(),
+            ids: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, id: i64) {
+        self.ids.push(id);
+    }
+}
+
+impl Drop for Copies {
+    fn drop(&mut self) {
+        let (server, token, ids) = (self.server.clone(), self.token.clone(), self.ids.clone());
+        let cleaned = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            runtime.block_on(async {
+                let client = KimaiClient::new(
+                    Some(Credentials::new(server, token)),
+                    Arc::new(HttpTransport::new()),
+                    1.0,
+                );
+                let mut left = Vec::new();
+                // A running entry is ended before it is deleted.
+                if let Ok(running) = client.active_timesheets().await {
+                    for entry in running.iter().filter(|entry| ids.contains(&entry.id)) {
+                        let end = entry.begin + jiff::SignedDuration::from_secs(1);
+                        let _ = client
+                            .update_timesheet(
+                                entry.id,
+                                &TimesheetUpdate {
+                                    end: Some(end),
+                                    ..TimesheetUpdate::default()
+                                },
+                            )
+                            .await;
+                    }
+                }
+                for id in ids {
+                    if client.delete_timesheet(id).await.is_err() {
+                        left.push(id);
+                    }
+                }
+                left
+            })
+        })
+        .join();
+        match cleaned {
+            Ok(left) if left.is_empty() => {}
+            other => eprintln!("the contract tests left entries behind: {other:?}"),
+        }
+    }
+}
+
 /// The first non-empty line of the file, which is the token.
 fn read_token(path: &str) -> String {
     std::fs::read_to_string(path)
@@ -450,6 +524,10 @@ async fn a_restarted_or_duplicated_entry_carries_none_of_sheaves_fields() {
         assert!(source.meta(name).is_some(), "the source has no {name}");
     }
 
+    // The copies are registered with the cleanup as soon as their ids are known,
+    // before any request that can fail. It is declared after `world`, so it runs
+    // first, while the real server is still ours.
+    let mut copies = Copies::of(&world);
     let restarted = kimai_patch(
         &world,
         &format!("timesheets/{}/restart", source.id),
@@ -458,31 +536,15 @@ async fn a_restarted_or_duplicated_entry_carries_none_of_sheaves_fields() {
     .await["id"]
         .as_i64()
         .expect("the restart's id");
+    copies.add(restarted);
     let duplicated = kimai_patch(&world, &format!("timesheets/{}/duplicate", source.id), "{}")
         .await["id"]
         .as_i64()
         .expect("the duplicate's id");
+    copies.add(duplicated);
 
-    // Read both, then clean up whatever happens: the restart is running, and
-    // began now, which is not on the day the sweep clears.
     let restarted_entry = world.read(restarted).await;
     let duplicated_entry = world.read(duplicated).await;
-    if restarted_entry.end.is_none() {
-        let end = restarted_entry.begin + jiff::SignedDuration::from_secs(1);
-        let _ = world
-            .client
-            .update_timesheet(
-                restarted,
-                &TimesheetUpdate {
-                    end: Some(end),
-                    ..TimesheetUpdate::default()
-                },
-            )
-            .await;
-    }
-    for id in [restarted, duplicated] {
-        world.client.delete_timesheet(id).await.unwrap();
-    }
 
     for (what, entry) in [
         ("restart", restarted_entry),

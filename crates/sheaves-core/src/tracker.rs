@@ -1385,10 +1385,14 @@ impl TimeTracker {
     /// Stops whatever runs, then starts a run on `target` from now.
     async fn begin_run(&self, target: &TimerTarget, notes: &str) {
         let inner = &self.inner;
-        self.stop_running_for_switch();
         let local = Uuid::new_v4();
         let now = inner.clock.now();
-        inner.update(|state| {
+        // The stop, the new run and both mutations go in under one hold of the
+        // state, so a refresh never sees the run without its create.
+        inner.update_queued(|state, queued| {
+            if let Some(running) = state.running_run().map(|run| run.id) {
+                queued.extend(inner.stop_run(state, running, now));
+            }
             state.runs.push(Run {
                 id: EntryId::Local(local),
                 project: target.project.clone(),
@@ -1405,17 +1409,17 @@ impl TimeTracker {
             });
             note_recent(state, target);
             note_last_activity(state, state.today(now));
+            queued.push(Mutation::Create {
+                local,
+                target: target.clone(),
+                notes: notes.to_string(),
+                begin: now,
+                end: None,
+                logged: false,
+            });
         });
         self.restart_clock();
-        self.enqueue(vec![Mutation::Create {
-            local,
-            target: target.clone(),
-            notes: notes.to_string(),
-            begin: now,
-            end: None,
-            logged: false,
-        }])
-        .await;
+        self.queue_changed().await;
     }
 
     pub async fn stop(&self, entry: &TrackedEntry) {
@@ -1440,54 +1444,13 @@ impl TimeTracker {
             return;
         };
         let now = self.inner.clock.now();
-        let mutation = self.record_stop(running.id, now);
-        self.inner
-            .update(|state| note_last_activity(state, state.today(now)));
-        self.restart_clock();
-        match mutation {
-            Some(mutation) => self.enqueue(vec![mutation]).await,
-            // The stop was folded into a still-queued create.
-            None => self.queue_changed().await,
-        }
-    }
-
-    /// Ends run `id` locally at `stopped_at` and returns the mutation that records
-    /// it, or `None` when a still-queued create absorbed the stop instead.
-    ///
-    /// The time measured here is what counts; Kimai's own stop of a running entry,
-    /// when another is created, uses the server's clock whenever the request lands.
-    /// That is why switching timers queues this rather than leaning on it.
-    fn record_stop(&self, id: EntryId, stopped_at: Timestamp) -> Option<Mutation> {
-        let now = self.inner.clock.now();
-        self.inner.update(|state| {
-            change_run(state, id, now, |run| {
-                run.end = Some(stopped_at.max(run.begin));
-                run.is_pending = true;
-            })
+        self.inner.update_queued(|state, queued| {
+            // `None`: the stop was folded into a still-queued create.
+            queued.extend(self.inner.stop_run(state, running.id, now));
+            note_last_activity(state, state.today(now));
         });
-        if let EntryId::Local(local) = id
-            && self.inner.queue.amend_create(local, stopped_at)
-        {
-            return None;
-        }
-        Some(Mutation::Stop { id, stopped_at })
-    }
-
-    /// The switch half of start and resume: whatever is running stops, measured now,
-    /// and the recording mutation is queued ahead of whatever follows it.
-    fn stop_running_for_switch(&self) {
-        let running = self
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .running_run()
-            .map(|run| run.id);
-        if let Some(id) = running
-            && let Some(mutation) = self.record_stop(id, self.inner.clock.now())
-        {
-            self.inner.queue.enqueue(mutation);
-        }
+        self.restart_clock();
+        self.queue_changed().await;
     }
 
     pub async fn toggle(&self, entry: &TrackedEntry) {
@@ -1557,24 +1520,23 @@ impl TimeTracker {
             return;
         }
         let now = self.inner.clock.now();
-        let mutations = self.inner.update(|state| {
+        let queued_any = self.inner.update_queued(|state, queued| {
             let Some(row) = state.row(entry, &self.inner.queue) else {
-                return Vec::new();
+                return false;
             };
             if row.is_locked {
-                return Vec::new();
+                return false;
             }
-            let mut mutations = Vec::new();
             for id in &row.runs {
                 change_run(state, *id, now, |run| {
                     run.is_pending = true;
-                    mutations.push(change(run));
+                    queued.push(change(run));
                 });
             }
-            mutations
+            !queued.is_empty()
         });
-        if !mutations.is_empty() {
-            self.enqueue(mutations).await;
+        if queued_any {
+            self.queue_changed().await;
         }
     }
 
@@ -1654,7 +1616,7 @@ impl TimeTracker {
         let end = offset_by(begin, seconds);
         let notes = notes.map(str::trim).unwrap_or("").to_string();
         let local = Uuid::new_v4();
-        inner.update(|state| {
+        inner.update_queued(|state, queued| {
             if day == state.day {
                 state.runs.push(Run {
                     id: EntryId::Local(local),
@@ -1672,16 +1634,16 @@ impl TimeTracker {
                 });
             }
             note_recent(state, target);
+            queued.push(Mutation::Create {
+                local,
+                target: target.clone(),
+                notes,
+                begin,
+                end: Some(end),
+                logged: true,
+            });
         });
-        self.enqueue(vec![Mutation::Create {
-            local,
-            target: target.clone(),
-            notes,
-            begin,
-            end: Some(end),
-            logged: true,
-        }])
-        .await;
+        self.queue_changed().await;
     }
 
     /// Sets `entry`'s row to `hours` by changing only its latest run: a stopped
@@ -1778,7 +1740,8 @@ impl TimeTracker {
                     logged: true,
                 });
             }
-            inner.update(|state| {
+            inner.update_queued(|state, queued| {
+                queued.extend(mutations);
                 change_run(state, latest.id, now, |run| {
                     run.begin = begin;
                     run.is_pending = true;
@@ -1806,14 +1769,15 @@ impl TimeTracker {
                 begin: None,
                 end: Some(end),
             });
-            inner.update(|state| {
+            inner.update_queued(|state, queued| {
+                queued.extend(mutations);
                 change_run(state, latest.id, now, |run| {
                     run.end = Some(end);
                     run.is_pending = true;
                 })
             });
         }
-        self.enqueue(mutations).await;
+        self.queue_changed().await;
     }
 
     /// Deletes every run of `entry`'s row.
@@ -1823,12 +1787,12 @@ impl TimeTracker {
         }
         let inner = &self.inner;
         let now = inner.clock.now();
-        let ids = inner.update(|state| {
+        let deleted = inner.update_queued(|state, queued| {
             let Some(row) = state.row(entry, &inner.queue) else {
-                return Vec::new();
+                return false;
             };
             if row.is_locked {
-                return Vec::new();
+                return false;
             }
             state.runs.retain(|run| !row.runs.contains(&run.id));
             // The menu bar's memory of today goes too, or "start on today" would
@@ -1841,13 +1805,12 @@ impl TimeTracker {
                 state.last_active_today = None;
             }
             note_last_activity(state, state.today(now));
-            row.runs.clone()
+            queued.extend(row.runs.iter().map(|id| Mutation::Delete { id: *id }));
+            !row.runs.is_empty()
         });
-        if ids.is_empty() {
-            return;
+        if deleted {
+            self.queue_changed().await;
         }
-        self.enqueue(ids.into_iter().map(|id| Mutation::Delete { id }).collect())
-            .await;
     }
 
     // MARK: Absences
@@ -1910,117 +1873,68 @@ impl TimeTracker {
                 self.trim(&row, absence.began, None, None).await;
             }
             AbsenceResolution::TrimAndLog(target) => {
-                let logged = self.log_absence(absence, target);
-                self.trim(&row, absence.began, Some(absence.ended), Some(logged))
-                    .await;
+                self.trim(
+                    &row,
+                    absence.began,
+                    Some(absence.ended),
+                    Some((absence, target)),
+                )
+                .await;
             }
         }
     }
 
     /// Ends `row`'s running run at `left_at`, and when `resuming_at` is given,
-    /// starts a new run in the row from then. `then` is queued last, with them.
+    /// starts a new run in the row from then. `logging` records the absence
+    /// itself (see `log_absence`), queued last, with them.
     async fn trim(
         &self,
         row: &TrackedEntry,
         left_at: Timestamp,
         resuming_at: Option<Timestamp>,
-        then: Option<Mutation>,
+        logging: Option<(&Absence, &TimerTarget)>,
     ) {
         let inner = &self.inner;
-        let running = {
-            let state = inner.state.lock().unwrap();
-            state.runs_of(row).into_iter().find(Run::is_running)
-        };
-        let Some(running) = running else {
-            if let Some(then) = then {
-                self.enqueue(vec![then]).await;
-            }
-            return;
-        };
-        let mut mutations: Vec<Mutation> =
-            self.record_stop(running.id, left_at).into_iter().collect();
         let now = inner.clock.now();
-        if let Some(resumed_at) = resuming_at {
-            let local = Uuid::new_v4();
-            inner.update(|state| {
-                state.runs.push(Run {
-                    id: EntryId::Local(local),
-                    begin: resumed_at,
-                    end: None,
-                    is_pending: true,
-                    is_logged: false,
-                    updated_at: now,
-                    ..running.clone()
-                });
-            });
-            mutations.push(Mutation::Create {
-                local,
-                target: running.target(),
-                notes: running.notes.clone(),
-                begin: resumed_at,
-                end: None,
-                logged: false,
-            });
-        }
-        mutations.extend(then);
-        inner.update(|state| note_last_activity(state, state.today(now)));
-        self.restart_clock();
-        // Queued together, then sent: enqueueing one at a time syncs in between, so
-        // a quit in that window would persist a stop with no start behind it, and
-        // leave a timer the user asked to keep running stopped, or the absence
-        // they asked to log unlogged.
-        if mutations.is_empty() {
-            self.queue_changed().await;
-        } else {
-            self.enqueue(mutations).await;
-        }
-    }
-
-    /// Records the absence itself against another target, with its real start and
-    /// end: the meeting you were actually in while the timer sat on something else.
-    /// Returns the create, for the caller to queue with the trim.
-    fn log_absence(&self, absence: &Absence, target: &TimerTarget) -> Mutation {
-        let local = Uuid::new_v4();
-        let now = self.inner.clock.now();
-        self.inner.update(|state| {
-            if absence.day(&state.zone) == state.day {
-                state.runs.push(Run {
-                    id: EntryId::Local(local),
-                    project: target.project.clone(),
-                    task: target.task.clone(),
-                    client: target.client.clone(),
-                    notes: String::new(),
-                    begin: absence.began,
-                    end: Some(absence.ended),
-                    is_locked: false,
-                    is_billable: true,
-                    is_logged: true,
-                    is_pending: true,
-                    updated_at: now,
-                });
+        // Everything goes in under one hold of the state, queued together, then
+        // sent: enqueueing one at a time syncs in between, so a quit in that
+        // window would persist a stop with no start behind it, and leave a timer
+        // the user asked to keep running stopped, or the absence they asked to
+        // log unlogged.
+        inner.update_queued(|state, queued| {
+            if let Some(running) = state.runs_of(row).into_iter().find(Run::is_running) {
+                queued.extend(inner.stop_run(state, running.id, left_at));
+                if let Some(resumed_at) = resuming_at {
+                    let local = Uuid::new_v4();
+                    state.runs.push(Run {
+                        id: EntryId::Local(local),
+                        begin: resumed_at,
+                        end: None,
+                        is_pending: true,
+                        is_logged: false,
+                        updated_at: now,
+                        ..running.clone()
+                    });
+                    queued.push(Mutation::Create {
+                        local,
+                        target: running.target(),
+                        notes: running.notes.clone(),
+                        begin: resumed_at,
+                        end: None,
+                        logged: false,
+                    });
+                }
+                note_last_activity(state, state.today(now));
             }
-            note_recent(state, target);
+            if let Some((absence, target)) = logging {
+                queued.push(log_absence(state, now, absence, target));
+            }
         });
-        Mutation::Create {
-            local,
-            target: target.clone(),
-            notes: String::new(),
-            begin: absence.began,
-            end: Some(absence.ended),
-            logged: true,
-        }
+        self.restart_clock();
+        self.queue_changed().await;
     }
 
     // MARK: Local bookkeeping
-
-    /// Queues a whole sequence before draining, so a sequence that only makes sense
-    /// together is never half persisted.
-    async fn enqueue(&self, mutations: Vec<Mutation>) {
-        for mutation in mutations {
-            self.inner.queue.enqueue(mutation);
-        }
-        self.queue_changed().await;
-    }
 
     async fn queue_changed(&self) {
         let pending = self.inner.queue.count() as u32;
@@ -2112,6 +2026,43 @@ fn project_budget(
 
 /// Counts one sync in flight for as long as it lives.
 struct InFlight<'a>(&'a AtomicUsize);
+
+/// Records the absence itself against another target, with its real start and
+/// end: the meeting you were actually in while the timer sat on something else.
+/// Returns the create, for the caller to queue with the trim.
+fn log_absence(
+    state: &mut State,
+    now: Timestamp,
+    absence: &Absence,
+    target: &TimerTarget,
+) -> Mutation {
+    let local = Uuid::new_v4();
+    if absence.day(&state.zone) == state.day {
+        state.runs.push(Run {
+            id: EntryId::Local(local),
+            project: target.project.clone(),
+            task: target.task.clone(),
+            client: target.client.clone(),
+            notes: String::new(),
+            begin: absence.began,
+            end: Some(absence.ended),
+            is_locked: false,
+            is_billable: true,
+            is_logged: true,
+            is_pending: true,
+            updated_at: now,
+        });
+    }
+    note_recent(state, target);
+    Mutation::Create {
+        local,
+        target: target.clone(),
+        notes: String::new(),
+        begin: absence.began,
+        end: Some(absence.ended),
+        logged: true,
+    }
+}
 
 impl<'a> InFlight<'a> {
     fn enter(count: &'a AtomicUsize) -> Self {
@@ -2232,6 +2183,44 @@ impl Inner {
         };
         self.changed();
         result
+    }
+
+    /// Applies `change` to the state and queues the mutations it pushes, both
+    /// under the state's lock, in that order of locks everywhere: state, then
+    /// queue. A refresh merging the server's list reads the queue under the
+    /// state lock to tell which local runs the server has yet to hear of. Were a
+    /// run put in the state and its mutation queued in two steps, the merge could
+    /// run between them and drop the run. The caller then calls `queue_changed`.
+    fn update_queued<T>(&self, change: impl FnOnce(&mut State, &mut Vec<Mutation>) -> T) -> T {
+        self.update(|state| {
+            let mut mutations = Vec::new();
+            let result = change(state, &mut mutations);
+            for mutation in mutations {
+                self.queue.enqueue(mutation);
+            }
+            result
+        })
+    }
+
+    /// Ends run `id` locally at `stopped_at` and returns the mutation that records
+    /// it, or `None` when a still-queued create absorbed the stop instead. Called
+    /// inside `update_queued`.
+    ///
+    /// The time measured here is what counts; Kimai's own stop of a running entry,
+    /// when another is created, uses the server's clock whenever the request lands.
+    /// That is why switching timers queues this rather than leaning on it.
+    fn stop_run(&self, state: &mut State, id: EntryId, stopped_at: Timestamp) -> Option<Mutation> {
+        let now = self.clock.now();
+        change_run(state, id, now, |run| {
+            run.end = Some(stopped_at.max(run.begin));
+            run.is_pending = true;
+        });
+        if let EntryId::Local(local) = id
+            && self.queue.amend_create(local, stopped_at)
+        {
+            return None;
+        }
+        Some(Mutation::Stop { id, stopped_at })
     }
 
     fn changed(&self) {

@@ -356,9 +356,9 @@ async fn an_update_applies_once_and_records_an_end() {
     assert_eq!(again.unwrap().description, "Elsewhere");
 }
 
-/// Only the last 20 change ids are kept on an entry.
+/// Only the last 100 change ids are kept on an entry.
 #[tokio::test]
-async fn an_entry_keeps_the_last_twenty_change_ids() {
+async fn an_entry_keeps_the_last_hundred_change_ids() {
     let setup = Setup::new();
     let (entry, _) = setup
         .create(Uuid::new_v4(), at(0.0), Some(at(60.0)), &[])
@@ -373,7 +373,7 @@ async fn an_entry_keeps_the_last_twenty_change_ids() {
         },
     };
     send(&setup, first, &rename("one")).await.unwrap();
-    for _ in 0..20 {
+    for _ in 0..100 {
         send(&setup, Uuid::new_v4(), &rename("more")).await.unwrap();
     }
 
@@ -390,7 +390,7 @@ async fn an_entry_keeps_the_last_twenty_change_ids() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(stored.len(), 20);
+    assert_eq!(stored.len(), 100);
 }
 
 /// A delete removes the entry; sent again, it finds it gone, answers 204 and

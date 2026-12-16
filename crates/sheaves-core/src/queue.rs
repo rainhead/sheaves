@@ -184,11 +184,23 @@ impl Queued {
     }
 }
 
+/// What the user did to a queued create after queueing it.
+#[derive(Default)]
+struct LaterChanges {
+    deleted: bool,
+    stopped: Option<Timestamp>,
+    /// Whether a stop has been passed, so later updates are not collected.
+    stop_seen: bool,
+    /// Updates queued before the first stop (only kept when there is one).
+    updates: Vec<(Uuid, Mutation)>,
+}
+
 /// What delivering a create came to.
 enum Created {
-    /// The entry it made, or found from an earlier attempt, and a change that must
-    /// follow it.
-    Landed(Box<Timesheet>, Option<Mutation>),
+    /// The entry it made, or found from an earlier attempt, a change that must
+    /// follow it, and the queued updates the create carried in its own request,
+    /// which are done.
+    Landed(Box<(Timesheet, Option<Mutation>, Vec<Uuid>)>),
     /// Deleted by the user before it was sent: nothing was posted, and the delete
     /// and any other change to it go too.
     Withdrawn,
@@ -375,9 +387,11 @@ impl MutationQueue {
             if state.pending[index].attempted_at.is_some() {
                 return;
             }
-            // The user also moved its start after queueing it. Folded in, the end
-            // could land before the start the update then sets, which Kimai
-            // refuses. The stop stays a change of its own, after the update.
+            // The user also moved its start after queueing it. Folded in here, the
+            // end could land before the start the update then sets, which Kimai
+            // refuses. The stop stays a change of its own, after the update, and
+            // `deliver_create` sends the create with the update and the stop
+            // already applied.
             if moves_begin(&state.pending, local) {
                 return;
             }
@@ -443,7 +457,8 @@ impl MutationQueue {
                             });
                             Ok(())
                         }
-                        Ok(Created::Landed(timesheet, follow_up)) => {
+                        Ok(Created::Landed(landed)) => {
+                            let (timesheet, follow_up, carried) = *landed;
                             self.change(|state| {
                                 remember(&mut state.resolved, local, timesheet.id);
                                 // The queue can have been emptied while the request
@@ -458,6 +473,7 @@ impl MutationQueue {
                                             state.pending.remove(0);
                                         }
                                     }
+                                    state.pending.retain(|queued| !carried.contains(&queued.id));
                                 }
                             });
                             report.resolved.insert(local, timesheet.id);
@@ -546,27 +562,30 @@ impl MutationQueue {
     }
 
     /// What the user did later to a create still queued: deleted it, or stopped
-    /// it at the earliest of the stops queued for it.
-    fn later_changes(&self, local: Uuid) -> (bool, Option<Timestamp>) {
+    /// it at the earliest of the stops queued for it. With a stop, also the
+    /// updates the user made to it before that stop, in order, each with the id
+    /// it is queued under.
+    fn later_changes(&self, local: Uuid) -> LaterChanges {
         let state = self.state.lock().unwrap();
-        let mut deleted = false;
-        let mut stopped: Option<Timestamp> = None;
+        let mut later = LaterChanges::default();
         for queued in state.pending.iter().skip(1) {
             match &queued.mutation {
-                Mutation::Delete { id } if *id == EntryId::Local(local) => deleted = true,
+                Mutation::Delete { id } if *id == EntryId::Local(local) => later.deleted = true,
                 Mutation::Stop { id, stopped_at } if *id == EntryId::Local(local) => {
-                    stopped = Some(stopped.map_or(*stopped_at, |at| at.min(*stopped_at)));
+                    later.stopped =
+                        Some(later.stopped.map_or(*stopped_at, |at| at.min(*stopped_at)));
+                    later.stop_seen = true;
+                }
+                Mutation::Update { id, .. } if *id == EntryId::Local(local) && !later.stop_seen => {
+                    later.updates.push((queued.id, queued.mutation.clone()));
                 }
                 _ => {}
             }
         }
-        // A stop the user made before moving the create's start can't be folded
-        // in: it could end the entry before the start the update sets. It stays
-        // queued and is sent after the create.
-        if moves_begin(&state.pending, local) {
-            stopped = None;
+        if later.stopped.is_none() {
+            later.updates.clear();
         }
-        (deleted, stopped)
+        later
     }
 
     /// Delivers the create at the head of the queue, once, through the Sheaves
@@ -595,14 +614,50 @@ impl MutationQueue {
         else {
             unreachable!("deliver_create takes a create");
         };
-        let begin = whole_second(*begin);
+        let (mut target, mut notes, mut begin, mut end) =
+            (target.clone(), notes.clone(), *begin, *end);
+        let later = self.later_changes(*local);
+        // The user changed the entry before stopping it: it is sent as the user
+        // left it, begun where the last edit put the start, and ended at the
+        // stop. Sent running with its first start, it would end another
+        // machine's timer at a moment the user never switched. The updates are
+        // then done; they are removed once the create lands.
+        let mut carried = Vec::new();
+        if !later.deleted {
+            for (queued_id, update) in &later.updates {
+                let Mutation::Update {
+                    notes: new_notes,
+                    target: new_target,
+                    begin: new_begin,
+                    end: new_end,
+                    ..
+                } = update
+                else {
+                    continue;
+                };
+                if let Some(new_notes) = new_notes {
+                    notes = new_notes.clone();
+                }
+                if let Some(new_target) = new_target {
+                    target = new_target.clone();
+                }
+                if let Some(new_begin) = new_begin {
+                    begin = *new_begin;
+                }
+                if new_end.is_some() {
+                    end = *new_end;
+                }
+                carried.push(*queued_id);
+            }
+        }
+        let begin = whole_second(begin);
         let mut post_end = end.map(whole_second);
         // Deleted or stopped later in the queue, after an attempt that kept it from
         // being amended. Posted running, it would end another machine's timer for
         // time the user then took back; posted already ended, it touches nothing
-        // else, as it would had the stop been folded into it.
-        let (deleted, stopped) = self.later_changes(*local);
-        if deleted {
+        // else, as it would had the stop been folded into it. Never ended before
+        // it begins.
+        if later.deleted {
             if head.attempted_at.is_none() {
                 log::info!("not posting a create the user deleted since");
                 return Ok(Created::Withdrawn);
@@ -612,10 +667,11 @@ impl MutationQueue {
             // other timer; the queued delete then removes it.
             post_end = Some(begin);
         } else if post_end.is_none()
-            && let Some(stopped) = stopped
+            && let Some(stopped) = later.stopped
         {
             post_end = Some(whole_second(stopped).max(begin));
         }
+        let (target, notes) = (&target, &notes);
         self.mark_sent(head);
         let tags: &[&str] = if *logged { &[LOGGED_TAG] } else { &[] };
         let (timesheet, applied) = client
@@ -649,7 +705,12 @@ impl MutationQueue {
             }),
             _ => None,
         };
-        Ok(Created::Landed(Box::new(timesheet), follow_up))
+        // Found made by an earlier attempt, it may not carry what was composed
+        // now, so the updates stay queued and are sent as the changes they are.
+        if applied == Outcome::Before {
+            carried.clear();
+        }
+        Ok(Created::Landed(Box::new((timesheet, follow_up, carried))))
     }
 
     /// Delivers a stop. The first time, it reads the entry back and decides what

@@ -535,8 +535,20 @@ mod listing_timesheets {
             let client = client.clone();
             async move { client.timesheets(&TimesheetQuery::default()).await }
         });
-        while held.held() == 0 {
-            tokio::task::yield_now().await;
+        // Waits for page one to reach the hold, or for the list to end without
+        // it (an error before the request), which would otherwise spin forever.
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while held.held() == 0 && !reading.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "page one never reached the hold");
+        if reading.is_finished() {
+            panic!(
+                "the list ended before page one was held: {:?}",
+                reading.await
+            );
         }
         client.set_credentials(Some(Credentials::new("https://other.example", "other")));
         held.release();

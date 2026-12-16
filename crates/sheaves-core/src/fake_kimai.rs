@@ -1280,11 +1280,14 @@ fn has_change(entry: &FakeTimesheet, id: &str) -> bool {
     changes_of(entry).iter().any(|known| known == id)
 }
 
-/// Adds `id` to the last 20 changes kept on `entry`.
+/// How many change ids the plugin keeps on an entry (`KEPT_CHANGES`).
+const KEPT_CHANGES: usize = 100;
+
+/// Adds `id` to the last `KEPT_CHANGES` changes kept on `entry`.
 fn remember_change(entry: &mut FakeTimesheet, id: &str) {
     let mut ids = changes_of(entry);
     ids.push(id.to_string());
-    let excess = ids.len().saturating_sub(20);
+    let excess = ids.len().saturating_sub(KEPT_CHANGES);
     ids.drain(..excess);
     entry
         .meta

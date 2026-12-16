@@ -1440,8 +1440,8 @@ mod after_review {
     /// (which moves its start to 09:30), then stopped it a minute before that
     /// start. The stop must not be folded into the create: the entry would then
     /// end before the start the update sets, and the server would refuse the
-    /// update. It is queued as a stop of its own, and ends the entry where it
-    /// begins.
+    /// update. It is queued as a stop of its own; the create is then sent with
+    /// the edit and the stop applied, ended where it begins.
     #[tokio::test]
     async fn a_stop_is_not_folded_into_a_create_whose_start_moves_later() {
         let harness = Harness::new();
@@ -1470,20 +1470,58 @@ mod after_review {
         assert_eq!(entry.end, Some(at(30.0)));
     }
 
-    /// The same, when the stop was queued without trying to fold it: the create
-    /// is not posted already ended before the start the update sets.
-    #[tokio::test]
-    async fn the_create_ignores_a_queued_stop_when_its_start_moves_later() {
-        let harness = Harness::new();
-        let local = Uuid::new_v4();
-        harness.queue.enqueue(create(local, at(0.0), None));
-        harness.queue.enqueue(Mutation::Update {
+    fn start_edit(local: Uuid, begin: Timestamp) -> Mutation {
+        Mutation::Update {
             id: EntryId::Local(local),
             notes: None,
             target: None,
-            begin: Some(at(30.0)),
+            begin: Some(begin),
             end: None,
+        }
+    }
+
+    /// Offline, the user started a timer at 09:00, edited its start to 08:45 and
+    /// stopped it at 10:00. Another machine's timer has run since 08:50. The
+    /// server must get one create, already finished as 08:45 to 10:00, and the
+    /// other machine's timer must keep running: the create never switches it.
+    /// The edit is done, so nothing is sent against the new entry afterwards.
+    #[tokio::test]
+    async fn a_start_edited_then_stopped_offline_is_sent_finished_as_edited() {
+        let harness = Harness::new();
+        let other = harness.insert(&website_design(), at(-10.0), None);
+        let local = Uuid::new_v4();
+        harness.queue.enqueue(create(local, at(0.0), None));
+        harness.queue.enqueue(start_edit(local, at(-15.0)));
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Local(local),
+            stopped_at: at(60.0),
         });
+        harness.server_clock.set(at(120.0));
+
+        let report = harness.drain().await;
+
+        assert!(report.discarded.is_empty(), "{:?}", report.discarded);
+        assert!(harness.queue.is_empty());
+        let created = harness.fake.creates();
+        assert_eq!(created.len(), 1);
+        assert!(!created[0].body["end"].is_null());
+        let entry = harness.fake.timesheet(report.resolved[&local]).unwrap();
+        assert_eq!(entry.begin, at(-15.0));
+        assert_eq!(entry.end, Some(at(60.0)));
+        assert!(harness.fake.timesheet(other).unwrap().is_running());
+        // Only the create reached the server: no update followed it.
+        assert_eq!(harness.fake.writes().len(), 1);
+    }
+
+    /// The user started a timer, stopped it at 09:29, and (in that order of
+    /// queueing) the edit of its start to 09:30 came first. The create must never
+    /// be sent ended before it begins.
+    #[tokio::test]
+    async fn a_stop_earlier_than_the_edited_start_never_ends_before_it_begins() {
+        let harness = Harness::new();
+        let local = Uuid::new_v4();
+        harness.queue.enqueue(create(local, at(0.0), None));
+        harness.queue.enqueue(start_edit(local, at(30.0)));
         harness.queue.enqueue(Mutation::Stop {
             id: EntryId::Local(local),
             stopped_at: at(29.0),
@@ -1491,11 +1529,41 @@ mod after_review {
 
         let report = harness.drain().await;
 
-        let created = harness.fake.creates();
-        assert!(created[0].body["end"].is_null());
         assert!(report.discarded.is_empty(), "{:?}", report.discarded);
+        let created = harness.fake.creates();
+        assert!(!created[0].body["end"].is_null());
         let entry = harness.fake.timesheet(report.resolved[&local]).unwrap();
+        assert_eq!(entry.begin, at(30.0));
         assert_eq!(entry.end, Some(at(30.0)));
+    }
+
+    /// The user stopped the timer and then edited it. The edit made after the stop
+    /// still goes after the create, and the entry ends up as edited.
+    #[tokio::test]
+    async fn an_edit_made_after_the_stop_still_applies() {
+        let harness = Harness::new();
+        let local = Uuid::new_v4();
+        harness.queue.enqueue(create(local, at(0.0), None));
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Local(local),
+            stopped_at: at(60.0),
+        });
+        harness.queue.enqueue(Mutation::Update {
+            id: EntryId::Local(local),
+            notes: Some("After".to_string()),
+            target: None,
+            begin: Some(at(5.0)),
+            end: None,
+        });
+
+        let report = harness.drain().await;
+
+        assert!(report.discarded.is_empty(), "{:?}", report.discarded);
+        assert!(harness.queue.is_empty());
+        let entry = harness.fake.timesheet(report.resolved[&local]).unwrap();
+        assert_eq!(entry.begin, at(5.0));
+        assert_eq!(entry.end, Some(at(60.0)));
+        assert_eq!(entry.description, "After");
     }
 
     /// A machine with no id sends changes whose ends the server records under

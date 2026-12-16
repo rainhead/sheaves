@@ -443,6 +443,54 @@ mod syncing {
         assert_eq!(fake.running().len(), 1);
     }
 
+    /// The user starts a timer while a sync is waiting for the server's list. A
+    /// refresh keeps a local run only while the queue names it, so the run and
+    /// its create must appear together: a state published with the new run on
+    /// screen and nothing queued for it is one a refresh could drop the run from.
+    /// The run must also still be there after the held refresh is let go.
+    #[tokio::test]
+    async fn a_new_run_is_never_shown_before_its_mutation_is_queued() {
+        let (fake, _) = server();
+        let held = Held::new(fake.clone(), "timesheets");
+        let mac = Machine::new(held.clone(), at(0.0));
+        mac.tracker.sync().await;
+        let inner = mac.tracker.inner.clone();
+        let unqueued: Arc<std::sync::Mutex<Vec<u64>>> = Arc::default();
+        let sink = unqueued.clone();
+        mac.tracker.observe(move |state| {
+            let local = state
+                .entries
+                .iter()
+                .flat_map(|row| row.runs.iter())
+                .any(|id| matches!(id, EntryId::Local(_)));
+            if local && inner.queue.is_empty() {
+                sink.lock().unwrap().push(state.revision);
+            }
+        });
+
+        held.hold();
+        let syncing = {
+            let tracker = mac.tracker.clone();
+            tokio::spawn(async move { tracker.sync().await })
+        };
+        wait_for("the held request to arrive", || held.held() > 0).await;
+        let starting = {
+            let tracker = mac.tracker.clone();
+            tokio::spawn(async move { tracker.start(&website_development(), None).await })
+        };
+        wait_for("the started timer to show", || {
+            mac.tracker.state().running_entry().is_some()
+        })
+        .await;
+        held.release();
+        syncing.await.unwrap();
+        starting.await.unwrap();
+
+        assert_eq!(unqueued.lock().unwrap().clone(), Vec::<u64>::new());
+        assert!(mac.tracker.state().running_entry().is_some());
+        assert_eq!(fake.running().len(), 1);
+    }
+
     /// The user changes their time zone in Kimai. The account is read again with
     /// the projects, ten minutes on, and the day follows the new zone.
     #[tokio::test]
