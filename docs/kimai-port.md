@@ -726,6 +726,36 @@ are both read correctly across the change of clocks.
   on that target whatever its note, as in the Harvest code; with a note, only a
   row with the same note.
 
+**What the first reviews changed.** CodeRabbit and a Fable review of the code
+found no way for a create to land twice or for a change to reach the wrong
+account, and a set of narrower faults, all fixed:
+
+- The queue records what each attempt sent before sending it: the end a create
+  was posted with, and the run a stop ended, which can be another run of the
+  row than the one the stop names. A retry after a lost reply recognises both.
+- A running create that the user deleted before it was sent is never posted;
+  one they stopped is posted already ended. Neither ends another machine's
+  timer for time the user took back, as a stop folded into the create already
+  didn't.
+- A stop whose read-back fails waits for the next drain, rather than being
+  thrown away. Logged time is posted without its tag if the tag can't be made.
+- An app's copy of a row is matched by its day, target and note as well as its
+  ids, so a delete can't reach runs that moved to another row since.
+- A sync keeps the local copy of runs with changes still queued, so a timer
+  started while the list was being fetched doesn't vanish until the next sync.
+- An absence trimmed and logged is queued in one step.
+- The account (time zone, first weekday, weekly hours) is read again every ten
+  minutes with the projects, not only at sign-in.
+- The server's address is spelled one way (`kimai::server_key`), so the same
+  server typed with a trailing slash still owns its queue and cache.
+- The plugin clears a create id and presence that Kimai's restart copied onto a
+  new entry; this was checked on the test server.
+
+Declined: a lost create that another machine moves more than a day before the
+retry is posted twice (the lookup searches the day before to the day after, and
+issue #69 removes the guess); and presence kept per user id rather than per
+server and user id, since one person uses one server.
+
 **A cost of the two-minute rule, accepted.** A stop that finds its entry ended
 by another machine ends a run in the same row begun up to two minutes after the
 stop, at its start, because the clocks may disagree. It can't tell that from a
@@ -745,8 +775,12 @@ and a token; the rest of their wording still says Harvest, for phase 5.
 
 ### Phase 5: the apps, docs and a release (Mac, then Hostess)
 
-Change sign-in on the Mac and in the GNOME app to ask for the server address
-and token. Remove "Harvest" from what the apps say. Rewrite the README's
+Sign-in already asks for the server address and token (phase 4). Remove
+"Harvest" from what the apps say. Show a row whose runs overlap
+(`TrackedEntry.overlaps`) and one whose run went past midnight
+(`ran_over_a_day`), and let the user fix it, by shortening or deleting a run,
+from the day view: every hazard this plan accepts until issue #69 rests on Peter
+seeing the overlap. The core computes both flags now; neither app shows them yet. Rewrite the README's
 "Connecting to Harvest" section and the parts of "How it works" that explain
 Harvest's behaviour. Update `CLAUDE.md`. Release 0.3.0 with the Mac zip and the
 `.deb`.
