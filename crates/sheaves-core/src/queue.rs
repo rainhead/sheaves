@@ -135,6 +135,15 @@ pub struct Owner {
     pub user_id: i64,
 }
 
+impl Owner {
+    pub fn new(server: &str, user_id: i64) -> Self {
+        Self {
+            server: crate::kimai::server_key(server),
+            user_id,
+        }
+    }
+}
+
 /// A mutation as the queue holds it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Queued {
@@ -147,6 +156,14 @@ struct Queued {
     /// looks for it before posting a second one.
     #[serde(default)]
     attempted_at: Option<Timestamp>,
+    /// What the last attempt sent, recorded before it went: the entry a stop
+    /// ended, which can be another run of the row than the one it names, and the
+    /// end it or a create carried. A retry after a lost reply reads these to
+    /// recognise its own earlier attempt.
+    #[serde(default)]
+    sent_to: Option<i64>,
+    #[serde(default)]
+    sent_end: Option<Timestamp>,
 }
 
 impl Queued {
@@ -155,8 +172,20 @@ impl Queued {
             id: Uuid::new_v4(),
             mutation,
             attempted_at: None,
+            sent_to: None,
+            sent_end: None,
         }
     }
+}
+
+/// What delivering a create came to.
+enum Created {
+    /// The entry it made, or found from an earlier attempt, and a change that must
+    /// follow it.
+    Landed(Timesheet, Option<Mutation>),
+    /// Deleted by the user before it was sent: nothing was posted, and the delete
+    /// and any other change to it go too.
+    Withdrawn,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -216,7 +245,11 @@ impl MutationQueue {
     /// cannot be read.
     pub fn open(path: impl Into<PathBuf>, clock: Arc<dyn Clock>) -> Self {
         let path = path.into();
-        let state = persistence::read_json_or_set_aside(&path).unwrap_or_default();
+        let mut state: Stored = persistence::read_json_or_set_aside(&path).unwrap_or_default();
+        // Saved before the address was spelled one way.
+        if let Some(owner) = &mut state.owner {
+            owner.server = crate::kimai::server_key(&owner.server);
+        }
         Self {
             state: Mutex::new(state),
             is_draining: AtomicBool::new(false),
@@ -245,6 +278,23 @@ impl MutationQueue {
             .iter()
             .map(|queued| queued.mutation.clone())
             .collect()
+    }
+
+    /// The entries that queued changes name, by their local ids and by the
+    /// server ids those earned.
+    pub fn unsent_subjects(&self) -> std::collections::HashSet<EntryId> {
+        let state = self.state.lock().unwrap();
+        let mut subjects = std::collections::HashSet::new();
+        for queued in &state.pending {
+            let subject = queued.mutation.subject();
+            subjects.insert(subject);
+            if let EntryId::Local(local) = subject
+                && let Some(resolution) = state.resolved.iter().rev().find(|r| r.local == local)
+            {
+                subjects.insert(EntryId::Server(resolution.server_id));
+            }
+        }
+        subjects
     }
 
     pub fn enqueue(&self, mutation: Mutation) {
@@ -377,7 +427,17 @@ impl MutationQueue {
                     // ordinary mutation with ordinary retries.
                     let local = *local;
                     match self.deliver_create(&head, client, zone).await {
-                        Ok((timesheet, follow_up)) => {
+                        Ok(Created::Withdrawn) => {
+                            self.change(|state| {
+                                if state.pending.first().map(|queued| queued.id) == Some(head.id) {
+                                    state.pending.retain(|queued| {
+                                        queued.mutation.subject() != EntryId::Local(local)
+                                    });
+                                }
+                            });
+                            Ok(())
+                        }
+                        Ok(Created::Landed(timesheet, follow_up)) => {
                             self.change(|state| {
                                 remember(&mut state.resolved, local, timesheet.id);
                                 // The queue can have been emptied while the request
@@ -452,15 +512,37 @@ impl MutationQueue {
         });
     }
 
-    fn mark_attempted(&self, head: &Queued) {
+    /// Records, before the request goes, that `head` is being sent, to which
+    /// entry and with which end.
+    fn mark_sent(&self, head: &Queued, to: Option<i64>, end: Option<Timestamp>) {
         let now = self.clock.now();
         self.change(|state| {
             if let Some(first) = state.pending.first_mut()
                 && first.id == head.id
             {
                 first.attempted_at = Some(now);
+                first.sent_to = to;
+                first.sent_end = end;
             }
         });
+    }
+
+    /// What the user did later to a create still queued: deleted it, or stopped
+    /// it at the earliest of the stops queued for it.
+    fn later_changes(&self, local: Uuid) -> (bool, Option<Timestamp>) {
+        let state = self.state.lock().unwrap();
+        let mut deleted = false;
+        let mut stopped: Option<Timestamp> = None;
+        for queued in state.pending.iter().skip(1) {
+            match &queued.mutation {
+                Mutation::Delete { id } if *id == EntryId::Local(local) => deleted = true,
+                Mutation::Stop { id, stopped_at } if *id == EntryId::Local(local) => {
+                    stopped = Some(stopped.map_or(*stopped_at, |at| at.min(*stopped_at)));
+                }
+                _ => {}
+            }
+        }
+        (deleted, stopped)
     }
 
     /// Delivers the create at the head of the queue, once.
@@ -476,7 +558,7 @@ impl MutationQueue {
         head: &Queued,
         client: &KimaiClient,
         zone: &TimeZone,
-    ) -> Result<(Timesheet, Option<Mutation>), ServerError> {
+    ) -> Result<Created, ServerError> {
         let Mutation::Create {
             local,
             target,
@@ -493,22 +575,19 @@ impl MutationQueue {
             let found = self
                 .find_created(*local, begin, client, zone)
                 .await
-                // The lookup failing says nothing about the create. Taken as its
-                // refusal, the drain would discard the user's change; it waits for
-                // the next drain instead, unless the token itself was refused.
-                .map_err(|error| match error {
-                    ServerError::Unauthorized | ServerError::NotConfigured => error,
-                    other => ServerError::Network {
-                        reason: format!(
-                            "could not check whether an earlier attempt was saved: {other}"
-                        ),
-                    },
-                })?;
+                .map_err(kept_for_later)?;
             if let Some(timesheet) = found {
                 log::info!(
                     "found entry {} from an earlier attempt; not posting again",
                     timesheet.id
                 );
+                // Posted already ended, by this queue: a later stop must know that
+                // end as its own, not as another machine's.
+                if let Some(sent) = head.sent_end
+                    && timesheet.end == Some(sent)
+                {
+                    self.remember_end(timesheet.id, sent);
+                }
                 // Wanted ended but found running: end it as the user did. Found
                 // ended though wanted running: someone stopped it since, and that
                 // stands.
@@ -519,12 +598,26 @@ impl MutationQueue {
                     }),
                     _ => None,
                 };
-                return Ok((timesheet, follow_up));
+                return Ok(Created::Landed(timesheet, follow_up));
             }
         }
 
         let mut post_end = end.map(whole_second);
-        if end.is_none() {
+        // Deleted or stopped later in the queue, after an attempt that kept it from
+        // being amended: posted running, it would end another machine's timer for
+        // time the user then took back. Withdrawn, or posted already ended, it
+        // touches nothing else, as it would had the stop been folded into it.
+        let (deleted, stopped) = self.later_changes(*local);
+        if deleted {
+            log::info!("not posting a create the user deleted since");
+            return Ok(Created::Withdrawn);
+        }
+        if post_end.is_none()
+            && let Some(stopped) = stopped
+        {
+            post_end = Some(whole_second(stopped).max(begin));
+        }
+        if post_end.is_none() {
             for running in client.active_timesheets().await? {
                 if running.begin < begin {
                     let update = TimesheetUpdate {
@@ -551,11 +644,28 @@ impl MutationQueue {
                 }
             }
         }
-        if *logged {
-            client.ensure_tag(LOGGED_TAG).await?;
-        }
-        self.mark_attempted(head);
-        let tags: &[&str] = if *logged { &[LOGGED_TAG] } else { &[] };
+        // Without the tag, logged time is still the user's time: it is posted
+        // untagged, and the day view marks an overlap it shouldn't, rather than
+        // the entry being lost because a tag could not be made.
+        let tagged = *logged
+            && match client.ensure_tag(LOGGED_TAG).await {
+                Ok(()) => true,
+                Err(error)
+                    if error.is_transient()
+                        || matches!(
+                            error,
+                            ServerError::Unauthorized | ServerError::NotConfigured
+                        ) =>
+                {
+                    return Err(error);
+                }
+                Err(error) => {
+                    log::warn!("posting logged time without its tag: {error}");
+                    false
+                }
+            };
+        self.mark_sent(head, None, post_end);
+        let tags: &[&str] = if tagged { &[LOGGED_TAG] } else { &[] };
         let timesheet = client
             .create_timesheet(&NewTimesheet {
                 project: target.project.id,
@@ -570,7 +680,7 @@ impl MutationQueue {
         if let Some(end) = post_end {
             self.remember_end(timesheet.id, end);
         }
-        Ok((timesheet, None))
+        Ok(Created::Landed(timesheet, None))
     }
 
     /// The entry a create sent before saved, found by the id it carried. It is
@@ -613,6 +723,23 @@ impl MutationQueue {
     ) -> Result<(), ServerError> {
         let server_id = self.server_id(id).ok_or(ServerError::NotFound)?;
         let stopped_at = whole_second(stopped_at);
+        // An earlier attempt ended another run of the row and its reply was lost.
+        // Found ended where it was sent, it landed; read as another machine's
+        // stop, the retry would look for a running run and could end one the user
+        // started since.
+        if let Some(sent_to) = head.sent_to
+            && sent_to != server_id
+            && let Some(sent) = self.written_end(sent_to)
+        {
+            match client.timesheet(sent_to).await {
+                Ok(earlier) if earlier.end == Some(sent) => {
+                    log::info!("the stop of entry {server_id} landed on entry {sent_to} before");
+                    return Ok(());
+                }
+                Ok(_) | Err(ServerError::NotFound) => {}
+                Err(error) => return Err(kept_for_later(error)),
+            }
+        }
         let timesheet = match client.timesheet(server_id).await {
             Ok(timesheet) => timesheet,
             // Deleted since: nothing to stop.
@@ -620,7 +747,7 @@ impl MutationQueue {
                 log::info!("not sending the stop of entry {server_id}: it was deleted");
                 return Ok(());
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(kept_for_later(error)),
         };
         if timesheet.exported {
             log::info!("not sending the stop of entry {server_id}: it was invoiced");
@@ -640,7 +767,8 @@ impl MutationQueue {
                 // run and ends it instead.
                 client
                     .active_timesheets()
-                    .await?
+                    .await
+                    .map_err(kept_for_later)?
                     .iter()
                     .find(|running| {
                         running.project.id == timesheet.project.id
@@ -657,7 +785,7 @@ impl MutationQueue {
             );
             return Ok(());
         };
-        self.mark_attempted(head);
+        self.mark_sent(head, Some(target), Some(end));
         // Remembered before it is sent, so that a retry after a lost reply finds
         // the end as its own rather than as another machine's stop. Taken for
         // another machine's, the retry would look for a running entry in the row
@@ -781,6 +909,19 @@ fn end_for_running(running: &Timesheet, stopped_at: Timestamp) -> Option<(i64, T
 /// Kimai keeps whole seconds, so times are compared and sent that way.
 pub(crate) fn whole_second(time: Timestamp) -> Timestamp {
     Timestamp::from_second(time.as_second()).expect("a whole second of a valid time")
+}
+
+/// A read made before a change, failing, says nothing about the change. Taken as
+/// its refusal, the drain would discard what the user did; it waits for the next
+/// drain instead, unless the token itself was refused.
+fn kept_for_later(error: ServerError) -> ServerError {
+    match error {
+        ServerError::Unauthorized | ServerError::NotConfigured => error,
+        error if error.is_transient() => error,
+        other => ServerError::Network {
+            reason: format!("could not read the entry before changing it: {other}"),
+        },
+    }
 }
 
 /// A write's outcome, with a reply that would not decode counted as the write

@@ -33,12 +33,19 @@ final class CreateIdSubscriber implements EventSubscriberInterface
 
     public function onCreate(TimesheetCreatePreEvent $event): void
     {
+        $timesheet = $event->getTimesheet();
+        // A timesheet restarted or duplicated in Kimai's web UI starts as a copy of
+        // another, custom fields included. A create id it didn't come with would
+        // let Sheaves take it for an entry of its own, and the copied presence
+        // describes a timer that has stopped. A new timesheet carries neither.
+        foreach ([MetaFieldSubscriber::CREATE_ID, MetaFieldSubscriber::PRESENCE] as $name) {
+            $timesheet->getMetaField($name)?->setValue(null);
+        }
         $id = $this->requests->getMainRequest()?->headers->get(self::HEADER);
         // Sheaves sends a UUID. Anything else is left alone rather than stored.
         if ($id === null || preg_match('/^[0-9a-fA-F-]{32,36}$/', $id) !== 1) {
             return;
         }
-        $timesheet = $event->getTimesheet();
         $field = $timesheet->getMetaField(MetaFieldSubscriber::CREATE_ID);
         if ($field === null) {
             $field = (new TimesheetMeta())

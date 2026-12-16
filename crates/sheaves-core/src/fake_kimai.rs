@@ -486,6 +486,11 @@ impl FakeKimai {
                     Ok(timesheet) => timesheet,
                     Err(response) => return response,
                 };
+                // Kimai asks for the right to edit the entry, which an invoiced one
+                // doesn't give.
+                if timesheet.exported {
+                    return reply(403, json!({"code": 403, "message": "Forbidden"}));
+                }
                 let name = call.body["name"].as_str().unwrap_or_default().to_string();
                 if ![fields::PRESENCE, fields::CREATE_ID, fields::HARVEST_ID]
                     .contains(&name.as_str())
@@ -523,6 +528,21 @@ impl FakeKimai {
             }
             _ => reply(404, json!({"code": 404, "message": "Not Found"})),
         }
+    }
+
+    /// Whether a project, its customer and an activity are all visible.
+    fn all_visible(state: &FakeState, project: i64, activity: i64) -> bool {
+        let project = state.projects.iter().find(|p| p.id == project);
+        project.is_some_and(|project| {
+            project.visible
+                && state
+                    .customers
+                    .iter()
+                    .any(|customer| customer.id == project.customer && customer.visible)
+        }) && state
+            .activities
+            .iter()
+            .any(|a| a.id == activity && a.visible)
     }
 
     /// The caller's own timesheet `id`: 404 when there is none, 403 when it is
@@ -647,6 +667,15 @@ impl FakeKimai {
                 json!({"errors": ["End date must not be earlier then start date."]}),
             );
         }
+        if end.is_none()
+            && let (Some(project), Some(activity)) = (project, activity)
+            && !Self::all_visible(state, project, activity)
+        {
+            errors.insert(
+                "activity".into(),
+                json!({"errors": ["Cannot start a disabled activity, project or customer."]}),
+            );
+        }
         if !errors.is_empty() {
             return validation_failed(errors);
         }
@@ -749,6 +778,14 @@ impl FakeKimai {
             errors.insert(
                 "project".into(),
                 json!({"errors": ["The selected choice is invalid."]}),
+            );
+        }
+        // Kimai refuses any change that leaves an entry running on a hidden
+        // activity or customer, as well as on a hidden project.
+        if changed.is_running() && !Self::all_visible(state, changed.project, changed.activity) {
+            errors.insert(
+                "activity".into(),
+                json!({"errors": ["Cannot start a disabled activity, project or customer."]}),
             );
         }
         if changed.end.is_some_and(|end| end < changed.begin) {

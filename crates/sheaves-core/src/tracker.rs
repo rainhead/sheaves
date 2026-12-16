@@ -24,7 +24,7 @@ use crate::clock::Clock;
 use crate::credentials::{CredentialError, CredentialStore, Login};
 use crate::kimai::{
     self, Credentials, Customer, KimaiClient, Project, ServerError, Timesheet, TimesheetQuery,
-    User, fields,
+    User, fields, server_key,
 };
 use crate::models::{Reference, offset_by, seconds_between};
 use crate::peers::board::Board;
@@ -412,10 +412,18 @@ impl State {
             .filter_map(|id| queue.server_id(*id).map(EntryId::Server))
             .collect();
         names.extend(earned);
-        // Only a row in the same invoiced state: when the run the copy is named by
-        // was invoiced since, the copy means the open runs left, not the locked row
-        // that now holds its id.
-        let same_state = |row: &&TrackedEntry| row.is_locked == entry.is_locked;
+        // Only a row of the same day, target, note and invoiced state. When the
+        // run the copy is named by was invoiced since, the copy means the open runs
+        // left, not the locked row that now holds its id; when a run moved to
+        // another row since, the copy means the runs that stayed, and an action
+        // must not reach the runs of the row it joined.
+        let same_state = |row: &&TrackedEntry| {
+            row.is_locked == entry.is_locked
+                && row.spent_date == entry.spent_date
+                && row.project.id == entry.project.id
+                && row.task.id == entry.task.id
+                && row.notes == entry.notes
+        };
         // The row's own id first: a run that moved to another row since takes the
         // row with it only when nothing else names it.
         self.entries
@@ -448,6 +456,9 @@ impl State {
 }
 
 const MAX_RECENTS: usize = 12;
+/// More hours than any entry holds. A number past it, typed by mistake, would
+/// move a time past the end of the calendar.
+const MAX_HOURS: f64 = 24.0 * 366.0;
 const ACCOUNT_DATA_LIFETIME: f64 = 600.0;
 /// Budgets cost a request for each project that has one, so they are not
 /// recounted on every start and stop.
@@ -671,10 +682,7 @@ impl TimeTracker {
 
         let result = async {
             let user = inner.client.current_user().await?;
-            let owner = Owner {
-                server: credentials.server.clone(),
-                user_id: user.id,
-            };
+            let owner = Owner::new(&credentials.server, user.id);
             let stranded = inner.queue.stranded_count(&owner);
             if stranded > 0 && !discarding_unsent_changes {
                 return Err(ConnectError::UnsentChangesBelongElsewhere { count: stranded });
@@ -833,10 +841,9 @@ impl TimeTracker {
             && let Some(credentials) = inner.client.installed_credentials()
         {
             match self.current_account().await {
-                Ok(account) => inner.queue.claim_if_free(Owner {
-                    server: credentials.server,
-                    user_id: account.user_id,
-                }),
+                Ok(account) => inner
+                    .queue
+                    .claim_if_free(Owner::new(&credentials.server, account.user_id)),
                 Err(error) => {
                     inner.note_sync_failure(&error);
                     return;
@@ -881,10 +888,9 @@ impl TimeTracker {
             // A queue filled before the first sync ever succeeded, or an empty one
             // still naming whoever was connected before, belongs to whoever is
             // connected now.
-            inner.queue.claim_if_free(Owner {
-                server: credentials.server,
-                user_id: account.user_id,
-            });
+            inner
+                .queue
+                .claim_if_free(Owner::new(&credentials.server, account.user_id));
         }
         // The names of projects and activities first: a list gives only their ids.
         self.refresh_account_data_if_stale().await?;
@@ -919,7 +925,14 @@ impl TimeTracker {
             })
             .unwrap_or_default();
         let now = inner.clock.now();
+        let queue = &inner.queue;
         inner.update(|state| {
+            // Runs changed while the list was being fetched, which the next sync
+            // will send: the local copy stands, whether changed, added or deleted,
+            // until the server has them. Read under the lock the actions change
+            // the runs under.
+            let unsent = queue.unsent_subjects();
+            let unsent_here = |run: &Run| unsent.contains(&run.id);
             let catalog = &state.catalog;
             let mut runs = Vec::new();
             let mut context = Vec::new();
@@ -940,6 +953,10 @@ impl TimeTracker {
                     runs.push(catalog.run_of(timesheet));
                 }
             }
+            runs.retain(|run| !unsent_here(run));
+            context.retain(|run| !unsent_here(run));
+            runs.extend(state.runs.iter().filter(|run| unsent_here(run)).cloned());
+            context.extend(state.context.iter().filter(|run| unsent_here(run)).cloned());
             state.runs = runs;
             state.context = context;
             state.seen_elsewhere = seen_elsewhere;
@@ -965,11 +982,22 @@ impl TimeTracker {
         Ok(())
     }
 
-    /// The signed-in account, asked of the server only when nothing on hand says.
+    /// The signed-in account, asked of the server when nothing on hand says, and
+    /// again with the projects and activities: the user can change their time
+    /// zone, first weekday and weekly hours in Kimai, and the zone decides which
+    /// day every entry falls on.
     async fn current_account(&self) -> Result<Account, ServerError> {
         let inner = &self.inner;
         let known = *inner.known_user.lock().unwrap();
-        let cached = inner.state.lock().unwrap().account.clone();
+        let now = inner.clock.now();
+        let cached = {
+            let state = inner.state.lock().unwrap();
+            state
+                .account_data_fetched_at
+                .is_some_and(|fetched| seconds_between(fetched, now) <= ACCOUNT_DATA_LIFETIME)
+                .then(|| state.account.clone())
+                .flatten()
+        };
         let server = inner
             .client
             .installed_credentials()
@@ -977,7 +1005,7 @@ impl TimeTracker {
             .unwrap_or_default();
         if let Some(account) = cached
             && known.is_none_or(|known| known == account.user_id)
-            && account.server == server
+            && server_key(&account.server) == server_key(&server)
         {
             return Ok(account);
         }
@@ -1030,7 +1058,7 @@ impl TimeTracker {
         if inner.queue.is_empty() {
             return Ok(false);
         }
-        if owner.server != credentials.server {
+        if owner.server != server_key(&credentials.server) {
             return Ok(true);
         }
         // The stored login says whose the credentials are. Only a login saved
@@ -1337,6 +1365,14 @@ impl TimeTracker {
             state
                 .row(entry, &self.inner.queue)
                 .and_then(|row| state.runs_of(&row).into_iter().find(Run::is_running))
+                // Its note or target changed elsewhere since the app drew it: the
+                // timer it showed running is still the one to stop.
+                .or_else(|| {
+                    state
+                        .running_run()
+                        .filter(|run| run.id == entry.id || entry.runs.contains(&run.id))
+                        .cloned()
+                })
         };
         let Some(running) = running else {
             return;
@@ -1496,7 +1532,7 @@ impl TimeTracker {
         hours: f64,
         notes: Option<&str>,
     ) {
-        if !hours.is_finite() {
+        if !hours.is_finite() || hours > MAX_HOURS {
             return;
         }
         let seconds = (hours * 3600.0).round();
@@ -1583,7 +1619,7 @@ impl TimeTracker {
     /// and the rest is logged as a finished entry from midnight, so the row stays
     /// on its day.
     pub async fn update_hours(&self, entry: &TrackedEntry, hours: f64) {
-        if entry.is_locked || !hours.is_finite() || hours < 0.0 {
+        if entry.is_locked || !hours.is_finite() || !(0.0..=MAX_HOURS).contains(&hours) {
             return;
         }
         let inner = &self.inner;
@@ -1769,27 +1805,38 @@ impl TimeTracker {
                 }
             }
             AbsenceResolution::TrimAndContinue => {
-                self.trim(&row, absence.began, Some(absence.ended)).await;
+                self.trim(&row, absence.began, Some(absence.ended), None)
+                    .await;
             }
             AbsenceResolution::TrimAndStop => {
-                self.trim(&row, absence.began, None).await;
+                self.trim(&row, absence.began, None, None).await;
             }
             AbsenceResolution::TrimAndLog(target) => {
-                self.trim(&row, absence.began, Some(absence.ended)).await;
-                self.log_absence(absence, target).await;
+                let logged = self.log_absence(absence, target);
+                self.trim(&row, absence.began, Some(absence.ended), Some(logged))
+                    .await;
             }
         }
     }
 
     /// Ends `row`'s running run at `left_at`, and when `resuming_at` is given,
-    /// starts a new run in the row from then.
-    async fn trim(&self, row: &TrackedEntry, left_at: Timestamp, resuming_at: Option<Timestamp>) {
+    /// starts a new run in the row from then. `then` is queued last, with them.
+    async fn trim(
+        &self,
+        row: &TrackedEntry,
+        left_at: Timestamp,
+        resuming_at: Option<Timestamp>,
+        then: Option<Mutation>,
+    ) {
         let inner = &self.inner;
         let running = {
             let state = inner.state.lock().unwrap();
             state.runs_of(row).into_iter().find(Run::is_running)
         };
         let Some(running) = running else {
+            if let Some(then) = then {
+                self.enqueue(vec![then]).await;
+            }
             return;
         };
         let mut mutations: Vec<Mutation> =
@@ -1817,11 +1864,13 @@ impl TimeTracker {
                 logged: false,
             });
         }
+        mutations.extend(then);
         inner.update(|state| note_last_activity(state, state.today(now)));
         self.restart_clock();
         // Queued together, then sent: enqueueing one at a time syncs in between, so
-        // a quit in that window would persist a stop with no start behind it and
-        // leave a timer the user asked to keep running stopped instead.
+        // a quit in that window would persist a stop with no start behind it, and
+        // leave a timer the user asked to keep running stopped, or the absence
+        // they asked to log unlogged.
         if mutations.is_empty() {
             self.queue_changed().await;
         } else {
@@ -1831,7 +1880,8 @@ impl TimeTracker {
 
     /// Records the absence itself against another target, with its real start and
     /// end: the meeting you were actually in while the timer sat on something else.
-    async fn log_absence(&self, absence: &Absence, target: &TimerTarget) {
+    /// Returns the create, for the caller to queue with the trim.
+    fn log_absence(&self, absence: &Absence, target: &TimerTarget) -> Mutation {
         let local = Uuid::new_v4();
         let now = self.inner.clock.now();
         self.inner.update(|state| {
@@ -1853,15 +1903,14 @@ impl TimeTracker {
             }
             note_recent(state, target);
         });
-        self.enqueue(vec![Mutation::Create {
+        Mutation::Create {
             local,
             target: target.clone(),
             notes: String::new(),
             begin: absence.began,
             end: Some(absence.ended),
             logged: true,
-        }])
-        .await;
+        }
     }
 
     // MARK: Local bookkeeping
@@ -2182,10 +2231,9 @@ impl Inner {
         // timesheet, however it came to be left behind. With credentials whose user
         // is not known, no cache can be vouched for.
         let vouched = match (*self.known_user.lock().unwrap(), login) {
-            (Some(known), Some(login)) => snapshot
-                .account
-                .as_ref()
-                .is_some_and(|account| account.user_id == known && account.server == login.server),
+            (Some(known), Some(login)) => snapshot.account.as_ref().is_some_and(|account| {
+                account.user_id == known && server_key(&account.server) == server_key(&login.server)
+            }),
             (_, None) => true,
             (None, Some(_)) => false,
         };

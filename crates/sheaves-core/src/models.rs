@@ -35,7 +35,13 @@ pub(crate) fn seconds_between(from: Timestamp, to: Timestamp) -> f64 {
 /// `instant` moved by `seconds`, which may be fractional or negative.
 pub(crate) fn offset_by(instant: Timestamp, seconds: f64) -> Timestamp {
     let nanos = instant.as_nanosecond() + (seconds * 1e9).round() as i128;
-    Timestamp::from_nanosecond(nanos).expect("within jiff's range")
+    // Past the end of the calendar, the latest time there is, not a panic: the
+    // callers clamp to a day.
+    Timestamp::from_nanosecond(nanos).unwrap_or(if seconds > 0.0 {
+        Timestamp::MAX
+    } else {
+        Timestamp::MIN
+    })
 }
 
 /// Decodes `data`, describing a failure by the path to the field that caused it.

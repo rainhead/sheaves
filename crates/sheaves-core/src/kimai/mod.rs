@@ -9,6 +9,7 @@ mod models;
 
 pub use client::{
     Credentials, KimaiClient, NewTimesheet, ServerError, TimesheetQuery, TimesheetUpdate,
+    server_key,
 };
 pub(crate) use models::parse_time;
 pub use models::{

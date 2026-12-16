@@ -10,8 +10,6 @@
 
 use std::sync::Arc;
 
-use jiff::tz::TimeZone;
-
 use crate::calendar_date::CalendarDate;
 use crate::clock::{Clock, SystemClock};
 use crate::fake_kimai::{
@@ -30,10 +28,14 @@ pub fn credentials() -> Credentials {
 
 /// The demo account, as of now, in this machine's time zone.
 pub fn server() -> Arc<FakeKimai> {
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    server_at(Arc::new(SystemClock))
+}
+
+/// The demo account as of `clock`'s now, in its time zone.
+fn server_at(clock: Arc<dyn Clock>) -> Arc<FakeKimai> {
     let now = clock.now();
+    let zone = clock.time_zone();
     let fake = FakeKimai::new(clock);
-    let zone = TimeZone::system();
     fake.set_time_zone(zone.iana_name().unwrap_or("UTC"));
     let user = fake.user_id();
 
@@ -60,7 +62,10 @@ pub fn server() -> Arc<FakeKimai> {
     // nothing: the three outcomes the panel draws differently.
     fake.add_project(project(101, "Online Store - Phase 1", 1, 5000.0, None));
     fake.add_project(project(102, "Internal Tools", 1, 0.0, None));
-    fake.add_project(project(103, "Marketing Website", 2, 200.0, Some("month")));
+    // Budgets for all time, not by the month, and spent last month: today's
+    // entries shrink early in the day, and the budgets must come out the same at
+    // any hour.
+    fake.add_project(project(103, "Marketing Website", 2, 200.0, None));
     let activities: [(i64, &[(i64, &str)]); 3] = [
         (
             101,
@@ -107,12 +112,19 @@ pub fn server() -> Arc<FakeKimai> {
         tags: Vec::new(),
         meta: Default::default(),
     };
-    // Last month's work on the store, which spends most of its budget.
+    // Last month's work: on the store, which spends most of its budget, and on
+    // the marketing site, which spends all of its budget and more.
     let last_month = offset_by(midnight, -30.0 * 24.0 * 3600.0);
     fake.insert(FakeTimesheet {
         begin: last_month,
         end: Some(offset_by(last_month, 38.93 * 3600.0)),
         ..entry(101, 201, 0.0, Some(0.0), "Product pages")
+    });
+    let marketing = offset_by(last_month, 2.0 * 24.0 * 3600.0);
+    fake.insert(FakeTimesheet {
+        begin: marketing,
+        end: Some(offset_by(marketing, 2.25 * 3600.0)),
+        ..entry(103, 233, 0.0, Some(0.0), "Homepage banner, first round")
     });
     fake.insert(entry(
         103,
@@ -134,19 +146,34 @@ mod tests {
     use crate::kimai::KimaiClient;
     use crate::queue::MutationQueue;
     use crate::snapshot::SnapshotStore;
+    use crate::test_support::fixture;
     use crate::tracker::{Connection, TimeTracker};
 
     /// The images are drawn from whatever this account syncs to, so it has to sync,
-    /// and to every state a picture needs.
+    /// and to every state a picture needs, at any hour: just after midnight, when
+    /// today's entries are squeezed into half an hour, as well as mid-afternoon.
     #[tokio::test]
     async fn syncs_to_every_state_the_images_show() {
+        for local in ["2026-12-15T00:30", "2026-12-15T14:00"] {
+            let now = local
+                .parse::<jiff::civil::DateTime>()
+                .unwrap()
+                .to_zoned(fixture::zone())
+                .unwrap()
+                .timestamp();
+            syncs_at(now).await;
+        }
+    }
+
+    async fn syncs_at(now: jiff::Timestamp) {
         let directory = tempfile::tempdir().unwrap();
+        let clock = fixture::clock(now);
         let tracker = TimeTracker::new(
-            KimaiClient::new(Some(credentials()), server(), 0.0),
+            KimaiClient::new(Some(credentials()), server_at(clock.clone()), 0.0),
             Arc::new(MemoryCredentialStore::default()),
             SnapshotStore::new(directory.path().join("snapshot.json")),
-            MutationQueue::open(directory.path().join("queue.json"), Arc::new(SystemClock)),
-            Arc::new(SystemClock),
+            MutationQueue::open(directory.path().join("queue.json"), clock.clone()),
+            clock,
         );
 
         tracker.sync().await;

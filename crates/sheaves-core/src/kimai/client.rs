@@ -27,11 +27,23 @@ pub struct Credentials {
     pub token: String,
 }
 
+/// A server's address in one spelling: without whitespace or a trailing slash,
+/// with the scheme and host in lower case and a default port left out. The same
+/// server typed two ways must name the same queue owner and the same cache.
+pub fn server_key(server: &str) -> String {
+    let trimmed = server.trim().trim_end_matches('/');
+    match Url::parse(trimmed) {
+        Ok(url) if url.has_host() => url.as_str().trim_end_matches('/').to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
 impl Credentials {
-    /// Trims whitespace pasted around either value.
+    /// Trims whitespace pasted around either value, and spells the server one
+    /// way (`server_key`).
     pub fn new(server: impl AsRef<str>, token: impl AsRef<str>) -> Self {
         Self {
-            server: server.as_ref().trim().to_string(),
+            server: server_key(server.as_ref()),
             token: token.as_ref().trim().to_string(),
         }
     }
