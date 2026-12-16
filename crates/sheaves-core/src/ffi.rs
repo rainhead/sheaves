@@ -62,7 +62,7 @@ impl TrackedEntry {
 #[uniffi::export]
 impl EntryId {
     /// The server's id, or `None` for an entry the server has not heard of yet.
-    pub fn harvest_id(&self) -> Option<i64> {
+    pub fn kimai_id(&self) -> Option<i64> {
         self.server_id()
     }
 }
