@@ -707,7 +707,7 @@ mod timers {
         assert!(state.entries.iter().all(|row| row.id.server_id().is_some()));
         // The request itself, not a count of requests: a discarded create would
         // leave the same number of reads behind.
-        let creates = writes(&fake, Method::Post, "timesheets");
+        let creates = fake.creates();
         assert_eq!(creates.len(), 1);
         let body = &creates[0].body;
         assert_eq!(body["project"], WEBSITE);
@@ -715,7 +715,7 @@ mod timers {
         assert_eq!(body["description"], "spike");
         assert_eq!(instant(&body["begin"]), at(0.0));
         assert!(body.get("end").is_none(), "{body}");
-        assert!(creates[0].create_id.is_some());
+        assert!(body["id"].as_str().is_some(), "{body}");
         let saved = fake.timesheets();
         assert_eq!(saved.len(), 1);
         assert!(saved[0].is_running());
@@ -749,9 +749,9 @@ mod timers {
         assert_eq!(running[0].activity, DEVELOPMENT);
     }
 
-    /// Switching must send the old timer's measured end ahead of the new create.
-    /// Leaning on the server's own stop would end the old timer whenever the
-    /// create landed.
+    /// Switching sends the old timer's measured end ahead of the new create. The
+    /// create would also end the old timer at its own begin, but the explicit end
+    /// does not wait on the create landing.
     #[tokio::test]
     async fn a_switch_ends_the_old_entry_before_it_creates_the_new_one() {
         let (fake, server_clock) = server();
@@ -766,8 +766,11 @@ mod timers {
         assert_eq!(writes.len(), 2, "{writes:?}");
         assert!(writes[0].is(Method::Patch, &format!("timesheets/{first}")));
         assert_eq!(instant(&writes[0].body["end"]), at(0.0));
-        assert!(writes[1].is(Method::Post, "timesheets"));
-        assert_eq!(instant(&writes[1].body["begin"]), at(0.0));
+        let creates = fake.creates();
+        assert_eq!(creates.len(), 1);
+        assert_eq!(instant(&creates[0].body["begin"]), at(0.0));
+        assert_eq!(fake.timesheet(first).unwrap().end, Some(at(0.0)));
+        assert_eq!(fake.running().len(), 1);
     }
 
     #[tokio::test]
@@ -825,14 +828,13 @@ mod timers {
 
         mac.tracker.stop_running().await;
 
-        assert!(matches!(
-            &mac.queue().pending()[..],
-            [Mutation::Create { end: Some(end), .. }] if *end == at(45.0)
-        ));
         mac.link.mend();
         mac.tracker.sync().await;
+        // The server heard of it once, already ended where the user stopped.
         assert_eq!(spans(&fake), [(0.0, Some(45.0))]);
-        assert_eq!(writes(&fake, Method::Post, "timesheets").len(), 1);
+        let creates = fake.creates();
+        assert_eq!(creates.len(), 1);
+        assert_eq!(instant(&creates[0].body["end"]), at(45.0));
         assert_eq!(mac.tracker.state().entries[0].hours(at(45.0)), 0.75);
     }
 
@@ -851,20 +853,16 @@ mod timers {
         let stopped = mac.tracker.state().entries[0].clone();
         mac.tracker.resume(&stopped).await;
 
-        let pending = mac.queue().pending();
-        assert_eq!(pending.len(), 2, "{pending:?}");
-        assert!(matches!(
-            &pending[0],
-            Mutation::Create { begin, end: Some(end), .. } if *begin == at(0.0) && *end == at(30.0)
-        ));
-        assert!(matches!(
-            &pending[1],
-            Mutation::Create { begin, end: None, .. } if *begin == at(60.0)
-        ));
         mac.set(at(90.0));
         mac.link.mend();
         mac.tracker.sync().await;
         assert_eq!(spans(&fake), [(0.0, Some(30.0)), (60.0, None)]);
+        // The first create went out already ended at the pause, and the second
+        // from the time of the resume.
+        let creates = fake.creates();
+        assert_eq!(creates.len(), 2);
+        assert_eq!(instant(&creates[0].body["end"]), at(30.0));
+        assert!(creates[1].body.get("end").is_none_or(Value::is_null));
         // One row, with half an hour banked and the new run on top.
         let rows = mac.tracker.state().entries;
         assert_eq!(rows.len(), 1);
@@ -878,7 +876,7 @@ mod timers {
     async fn a_stop_after_a_lost_reply_ends_the_entry_that_landed() {
         let (fake, _) = server();
         let mac = machine(&fake).await;
-        fake.fault(Method::Post, "timesheets", FaultKind::LoseReply, 1);
+        fake.fault(Method::Post, "sheaves/changes", FaultKind::LoseReply, 1);
         mac.tracker.start(&website_development(), None).await;
         assert_eq!(fake.timesheets().len(), 1);
         assert_eq!(mac.tracker.state().pending_count, 1);
@@ -888,7 +886,10 @@ mod timers {
 
         assert_eq!(mac.tracker.state().pending_count, 0);
         assert_eq!(spans(&fake), [(0.0, Some(20.0))]);
-        assert_eq!(writes(&fake, Method::Post, "timesheets").len(), 1);
+        // Sent once and lost, then once more with the same id.
+        let creates = fake.creates();
+        assert_eq!(creates.len(), 2);
+        assert_eq!(creates[0].body["id"], creates[1].body["id"]);
     }
 
     /// Resume starts a new run in the row from now. Kimai's restart endpoint isn't
@@ -910,7 +911,7 @@ mod timers {
             "{:?}",
             fake.calls()
         );
-        let creates = writes(&fake, Method::Post, "timesheets");
+        let creates = fake.creates();
         assert_eq!(creates.len(), 1);
         assert_eq!(creates[0].body["project"], WEBSITE);
         assert_eq!(creates[0].body["activity"], DEVELOPMENT);
@@ -1618,7 +1619,7 @@ mod logging_time {
             )
             .await;
 
-        let creates = writes(&fake, Method::Post, "timesheets");
+        let creates = fake.creates();
         assert_eq!(creates.len(), 1);
         let body = &creates[0].body;
         assert_eq!(body["project"], WEBSITE);
@@ -1987,7 +1988,7 @@ mod rejected_token {
         mac.tracker.start(&website_development(), None).await;
         let Machine { directory, .. } = mac;
 
-        fake.fault(Method::Post, "timesheets", FaultKind::Refuse(401), 1);
+        fake.fault(Method::Post, "sheaves/changes", FaultKind::Refuse(401), 1);
         let reopened = Machine::in_directory(fake.clone(), at(0.0), directory, Some(2));
         reopened.launch().await;
 
@@ -2275,7 +2276,7 @@ mod one_record_of_the_connection {
         tracker.bootstrap().await;
 
         assert_eq!(tracker.state().connection, Connection::NeedsCredentials);
-        assert!(writes(&fake, Method::Post, "timesheets").is_empty());
+        assert!(fake.creates().is_empty());
         assert!(gets(&fake, "users/me").is_empty());
         assert_eq!(mac.queue().count(), 1);
     }
@@ -2343,7 +2344,7 @@ mod one_record_of_the_connection {
         tracker.bootstrap().await;
 
         assert_eq!(store.read().unwrap().unwrap().user_id, Some(fake.user_id()));
-        assert_eq!(writes(&fake, Method::Post, "timesheets").len(), 1);
+        assert_eq!(fake.creates().len(), 1);
         // Two reads in the launch: the bootstrap's, to learn the user, and the
         // first sync's, which asks for the account itself because the cached one
         // is older than the account data's lifetime says it may be. The next sync
@@ -2481,7 +2482,7 @@ mod queue_ownership {
             .unwrap();
 
         assert_eq!(mac.tracker.state().pending_count, 0);
-        assert_eq!(writes(&fake, Method::Post, "timesheets").len(), 1);
+        assert_eq!(fake.creates().len(), 1);
         assert_eq!(fake.running().len(), 1);
     }
 
@@ -2522,7 +2523,7 @@ mod queue_ownership {
             Err(ConnectError::UnsentChangesBelongElsewhere { count: 1 })
         );
         assert_eq!(tracker.state().connection, Connection::NeedsCredentials);
-        assert!(writes(&fake, Method::Post, "timesheets").is_empty());
+        assert!(fake.creates().is_empty());
         // Still on disk for the account that made it to come back to.
         assert_eq!(
             MutationQueue::open(directory.path().join("queue.json"), fixture::clock(at(0.0)))
@@ -2549,7 +2550,7 @@ mod queue_ownership {
             result,
             Err(ConnectError::UnsentChangesBelongElsewhere { count: 1 })
         );
-        assert!(writes(&fake, Method::Post, "timesheets").is_empty());
+        assert!(fake.creates().is_empty());
         assert!(fake.timesheets().is_empty());
     }
 
@@ -2564,7 +2565,7 @@ mod queue_ownership {
 
         assert_eq!(tracker.state().connection, Connection::Online);
         assert_eq!(tracker.state().pending_count, 0);
-        assert!(writes(&fake, Method::Post, "timesheets").is_empty());
+        assert!(fake.creates().is_empty());
         let queue =
             MutationQueue::open(directory.path().join("queue.json"), fixture::clock(at(0.0)));
         assert_eq!(
@@ -2590,7 +2591,7 @@ mod queue_ownership {
         mac.tracker.sync().await;
 
         // The queued start went out after all, under the account that made it.
-        let creates = writes(&fake, Method::Post, "timesheets");
+        let creates = fake.creates();
         assert_eq!(creates.len(), 1);
         assert_eq!(mac.tracker.state().connection, Connection::Online);
         assert_eq!(
@@ -2615,7 +2616,7 @@ mod queue_ownership {
 
         tracker.bootstrap().await;
 
-        assert!(writes(&fake, Method::Post, "timesheets").is_empty());
+        assert!(fake.creates().is_empty());
         assert_eq!(tracker.state().connection, Connection::NeedsCredentials);
         assert_eq!(tracker.state().pending_count, 1);
     }
@@ -2637,7 +2638,7 @@ mod queue_ownership {
 
         tracker.bootstrap().await;
 
-        assert!(writes(&fake, Method::Post, "timesheets").is_empty());
+        assert!(fake.creates().is_empty());
         assert_eq!(tracker.state().connection, Connection::NeedsCredentials);
     }
 
@@ -2673,7 +2674,7 @@ mod queue_ownership {
 
         tracker.sync().await;
 
-        assert!(writes(&fake, Method::Post, "timesheets").is_empty());
+        assert!(fake.creates().is_empty());
         assert_eq!(tracker.state().connection, Connection::NeedsCredentials);
     }
 
@@ -2684,7 +2685,7 @@ mod queue_ownership {
         let (fake, _) = server();
         let directory = tempfile::tempdir().unwrap();
         unowned_create(directory.path());
-        fake.fault(Method::Post, "timesheets", FaultKind::Refuse(500), 1);
+        fake.fault(Method::Post, "sheaves/changes", FaultKind::Refuse(500), 1);
         let mac = Machine::in_directory(fake.clone(), at(0.0), directory, Some(2));
 
         mac.tracker.sync().await;
@@ -2709,7 +2710,7 @@ mod queue_ownership {
             .unwrap();
 
         assert_eq!(mac.tracker.state().pending_count, 0);
-        assert_eq!(writes(&fake, Method::Post, "timesheets").len(), 1);
+        assert_eq!(fake.creates().len(), 1);
         assert_eq!(
             mac.queue().owner().map(|owner| owner.user_id),
             Some(fake.user_id())
@@ -2752,7 +2753,7 @@ mod queue_ownership {
 
         assert_eq!(result, Ok(()));
         assert_eq!(mac.tracker.state().pending_count, 0);
-        assert_eq!(writes(&fake, Method::Post, "timesheets").len(), 1);
+        assert_eq!(fake.creates().len(), 1);
         assert_eq!(fake.running().len(), 1);
     }
 
@@ -2846,11 +2847,12 @@ mod resolving_an_absence {
         assert_eq!(writes.len(), 2, "{writes:?}");
         assert!(writes[0].is(Method::Patch, &format!("timesheets/{id}")));
         assert_eq!(instant(&writes[0].body["end"]), at(30.0));
-        assert!(writes[1].is(Method::Post, "timesheets"));
-        assert_eq!(instant(&writes[1].body["begin"]), at(60.0));
-        assert!(writes[1].body.get("end").is_none());
-        assert_eq!(writes[1].body["project"], WEBSITE);
-        assert_eq!(writes[1].body["activity"], DEVELOPMENT);
+        let creates = fake.creates();
+        assert_eq!(creates.len(), 1);
+        assert_eq!(instant(&creates[0].body["begin"]), at(60.0));
+        assert!(creates[0].body.get("end").is_none_or(Value::is_null));
+        assert_eq!(creates[0].body["project"], WEBSITE);
+        assert_eq!(creates[0].body["activity"], DEVELOPMENT);
         assert_eq!(
             spans(&fake),
             [(-120.0, Some(-60.0)), (0.0, Some(30.0)), (60.0, None)]
@@ -3104,13 +3106,12 @@ mod trimming_a_create_not_yet_sent {
             )
             .await;
 
-        assert!(matches!(
-            &mac.queue().pending()[..],
-            [Mutation::Create { end: Some(end), .. }] if *end == at(20.0)
-        ));
         mac.link.mend();
         mac.tracker.sync().await;
         assert_eq!(spans(&fake), [(0.0, Some(20.0))]);
+        let creates = fake.creates();
+        assert_eq!(creates.len(), 1);
+        assert_eq!(instant(&creates[0].body["end"]), at(20.0));
     }
 
     #[tokio::test]
@@ -3243,9 +3244,7 @@ mod two_machines {
             spans(&desk.fake),
             [(-120.0, Some(-60.0)), (120.0, Some(150.0)), (0.0, None)]
         );
-        let created = writes(&desk.fake, Method::Post, "timesheets")
-            .pop()
-            .unwrap();
+        let created = desk.fake.creates().pop().unwrap();
         assert_eq!(instant(&created.body["begin"]), at(0.0));
         assert!(created.body.get("end").is_none());
         // Hostess's half hour is untouched.
@@ -3455,13 +3454,13 @@ mod two_machines {
     }
 
     /// The server saved the create and the reply was lost. However many times the
-    /// Mac syncs afterwards, it adopts the entry it finds by the id the create
-    /// carried, and never posts a second.
+    /// Mac syncs afterwards, the server answers a repeat of the create with the
+    /// entry it made, and never makes a second.
     #[tokio::test]
     async fn a_create_whose_reply_was_lost_makes_one_entry() {
         let desk = Desk::new(|_| {}).await;
         desk.fake
-            .fault(Method::Post, "timesheets", FaultKind::LoseReply, 1);
+            .fault(Method::Post, "sheaves/changes", FaultKind::LoseReply, 1);
 
         desk.mac
             .tracker
@@ -3474,7 +3473,10 @@ mod two_machines {
         desk.hostess.tracker.sync().await;
 
         assert_eq!(desk.fake.timesheets().len(), 1);
-        assert_eq!(writes(&desk.fake, Method::Post, "timesheets").len(), 1);
+        // The create went out twice with one id, and made one entry.
+        let sent = desk.fake.creates();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].body["id"], sent[1].body["id"]);
         for machine in [&desk.mac, &desk.hostess] {
             let state = machine.tracker.state();
             assert_eq!(state.pending_count, 0);

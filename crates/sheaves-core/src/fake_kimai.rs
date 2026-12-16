@@ -275,6 +275,11 @@ impl FakeKimai {
             .collect()
     }
 
+    /// The names of the tags that exist on the server.
+    pub fn tags(&self) -> Vec<String> {
+        self.state.lock().unwrap().tags.clone()
+    }
+
     pub fn calls(&self) -> Vec<FakeCall> {
         self.state.lock().unwrap().calls.clone()
     }
@@ -284,6 +289,22 @@ impl FakeKimai {
         self.calls()
             .into_iter()
             .filter(|call| call.method != Method::Get)
+            .collect()
+    }
+
+    /// The creates sent through `POST sheaves/changes`, in order. Each call's body
+    /// is the create's own fields (project, activity, begin, end, description,
+    /// tags) with the change's `id` added.
+    pub fn creates(&self) -> Vec<FakeCall> {
+        self.writes()
+            .into_iter()
+            .filter(|call| call.is(Method::Post, "sheaves/changes"))
+            .filter_map(|mut call| {
+                let mut fields = call.body.get("create")?.clone();
+                fields["id"] = call.body["id"].clone();
+                call.body = fields;
+                Some(call)
+            })
             .collect()
     }
 
@@ -645,6 +666,9 @@ impl FakeKimai {
                 "no",
             );
         }
+        // A refused change leaves nothing behind, as the plugin's transaction rolls
+        // back: not the tag it made, nor the timer it ended.
+        let before = (state.timesheets.clone(), state.tags.clone());
         let mut fields = fields.clone();
         let begin = fields["begin"].as_str().and_then(|text| parse(text, user));
         if let Some(begin) = begin.map(truncate)
@@ -684,7 +708,11 @@ impl FakeKimai {
             create_id: Some(id),
             ..call.clone()
         };
-        applied(self.create(state, user, &inner), "yes")
+        let response = self.create(state, user, &inner);
+        if !(200..300).contains(&response.status) {
+            (state.timesheets, state.tags) = before;
+        }
+        applied(response, "yes")
     }
 
     fn create(&self, state: &mut FakeState, user: &FakeUser, call: &FakeCall) -> Response {
@@ -1007,3 +1035,6 @@ fn truncate(time: Timestamp) -> Timestamp {
 fn is_uuid(text: &str) -> bool {
     (32..=36).contains(&text.len()) && text.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
+
+#[cfg(test)]
+mod tests;

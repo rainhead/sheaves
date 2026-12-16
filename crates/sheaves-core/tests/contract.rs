@@ -1,0 +1,542 @@
+//! What the Sheaves plugin's `POST /api/sheaves/changes` must do, written once
+//! against a `KimaiClient` and run two ways: always against the in-memory fake,
+//! and also against a real Kimai when `SHEAVES_CONTRACT_SERVER` names one (for
+//! example `http://127.0.0.1:8020`), so that the fake and the PHP can't drift
+//! apart unseen. Run them against a throwaway server before every Kimai upgrade,
+//! since the plugin calls Kimai's own classes:
+//!
+//! ```sh
+//! SHEAVES_CONTRACT_SERVER=http://127.0.0.1:8020 \
+//! SHEAVES_CONTRACT_TOKEN_FILE=/path/to/token \
+//!   cargo test -p sheaves-core --test contract
+//! ```
+//!
+//! `SHEAVES_CONTRACT_TOKEN_FILE` names a file whose first non-empty line is the
+//! API token. The token is never printed.
+//!
+//! Against a real server each scenario makes its own entries on a day in 2001,
+//! chosen at random for each run, and deletes every entry on that day when it
+//! ends, whether or not it passed. The scenarios run one at a time, because a
+//! running create ends any earlier running entry on the same account. The
+//! account must have no timer running, or the scenarios about running timers
+//! would meet it.
+
+#[allow(dead_code)]
+mod support;
+
+use std::sync::Arc;
+
+use jiff::Timestamp;
+use jiff::civil::{self, Date};
+use jiff::tz::TimeZone;
+use tokio::sync::{Mutex, MutexGuard};
+use uuid::Uuid;
+
+use sheaves_core::clock::ManualClock;
+use sheaves_core::fake_kimai::FakeKimai;
+use sheaves_core::kimai::{
+    Applied, Credentials, KimaiClient, NewTimesheet, ServerError, Timesheet, TimesheetQuery, fields,
+};
+use sheaves_core::transport::{HttpTransport, Transport};
+
+const LOGGED: &str = "logged";
+
+/// Real servers take one scenario at a time.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
+
+/// A server to run a scenario against, and the quiet day it may use.
+struct World {
+    label: &'static str,
+    client: Arc<KimaiClient>,
+    project: i64,
+    activity: i64,
+    zone: TimeZone,
+    day: Date,
+    /// Set for the fake, whose insides a scenario may also look at.
+    fake: Option<Arc<FakeKimai>>,
+    /// Set for a real server: how to delete the day's entries afterwards.
+    _sweep: Option<Sweep>,
+    // Last, so dropped last: the sweep above runs before the next scenario starts.
+    _turn: Option<MutexGuard<'static, ()>>,
+}
+
+struct Sweep {
+    server: String,
+    token: String,
+    from: civil::DateTime,
+    to: civil::DateTime,
+}
+
+/// The day's entries, as the query the client makes takes them.
+fn day_query(from: civil::DateTime, to: civil::DateTime) -> TimesheetQuery {
+    TimesheetQuery {
+        begin: Some(from),
+        end: Some(to),
+        ..TimesheetQuery::default()
+    }
+}
+
+impl Drop for Sweep {
+    /// Deletes every entry on the scenario's day. It runs on a thread of its own
+    /// with its own runtime, because a drop can't wait on the test's runtime, and
+    /// it runs while an assertion is unwinding too.
+    fn drop(&mut self) {
+        let server = self.server.clone();
+        let token = self.token.clone();
+        let (from, to) = (self.from, self.to);
+        let swept = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            runtime.block_on(async {
+                let client = KimaiClient::new(
+                    Some(Credentials::new(server, token)),
+                    Arc::new(HttpTransport::new()),
+                    1.0,
+                );
+                let mut left = Vec::new();
+                for entry in client.timesheets(&day_query(from, to)).await? {
+                    if client.delete_timesheet(entry.id).await.is_err() {
+                        left.push(entry.id);
+                    }
+                }
+                Ok::<_, ServerError>(left)
+            })
+        })
+        .join();
+        match swept {
+            Ok(Ok(left)) if left.is_empty() => {}
+            other => eprintln!("the contract tests left entries on {from}: {other:?}"),
+        }
+    }
+}
+
+/// The first non-empty line of the file, which is the token.
+fn read_token(path: &str) -> String {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("can't read the token file {path}: {error}"))
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_else(|| panic!("the token file {path} is empty"))
+        .to_string()
+}
+
+/// A day in 2001, different on every run, that no real entry is on.
+fn quiet_day() -> Date {
+    let bytes = Uuid::new_v4().into_bytes();
+    civil::date(2001, 1 + (bytes[0] % 12) as i8, 1 + (bytes[1] % 28) as i8)
+}
+
+impl World {
+    /// The worlds to run against: the fake, and a real server if one is named.
+    async fn all() -> Vec<World> {
+        let mut worlds = vec![Self::fake().await];
+        if let Some(world) = Self::real().await {
+            worlds.push(world);
+        }
+        worlds
+    }
+
+    async fn fake() -> World {
+        let clock = Arc::new(ManualClock::new(
+            "2026-12-15T09:00:00-08:00".parse().unwrap(),
+            TimeZone::get("America/Los_Angeles").unwrap(),
+        ));
+        let fake = support::server(clock);
+        let transport: Arc<dyn Transport> = fake.clone();
+        let client = Arc::new(KimaiClient::new(
+            Some(support::credentials()),
+            transport,
+            0.0,
+        ));
+        let zone = zone_of(&client).await;
+        let target = support::target();
+        World {
+            label: "the fake",
+            client,
+            project: target.project.id,
+            activity: target.task.id,
+            zone,
+            day: quiet_day(),
+            fake: Some(fake),
+            _sweep: None,
+            _turn: None,
+        }
+    }
+
+    async fn real() -> Option<World> {
+        let server = std::env::var("SHEAVES_CONTRACT_SERVER").ok()?;
+        let token_file = std::env::var("SHEAVES_CONTRACT_TOKEN_FILE")
+            .expect("SHEAVES_CONTRACT_TOKEN_FILE names the file holding the API token");
+        let token = read_token(&token_file);
+        let turn = ONE_AT_A_TIME.lock().await;
+        let client = Arc::new(KimaiClient::new(
+            Some(Credentials::new(&server, &token)),
+            Arc::new(HttpTransport::new()),
+            1.0,
+        ));
+        let zone = zone_of(&client).await;
+        let (project, activity) = find_target(&client).await;
+        let running = client.active_timesheets().await.unwrap();
+        assert!(
+            running.is_empty(),
+            "stop the timer running on the test account first: the scenarios about \
+             running timers would meet it"
+        );
+        let day = quiet_day();
+        let from = day.at(0, 0, 0, 0);
+        let to = day.at(23, 59, 59, 0);
+        assert!(
+            client
+                .timesheets(&day_query(from, to))
+                .await
+                .unwrap()
+                .is_empty(),
+            "{day} isn't quiet"
+        );
+        Some(World {
+            label: "the real server",
+            client,
+            project,
+            activity,
+            zone,
+            day,
+            fake: None,
+            _sweep: Some(Sweep {
+                server,
+                token,
+                from,
+                to,
+            }),
+            _turn: Some(turn),
+        })
+    }
+
+    /// `hour:minute` on the world's day, in the user's time zone.
+    fn at(&self, hour: i8, minute: i8) -> Timestamp {
+        self.day
+            .at(hour, minute, 0, 0)
+            .to_zoned(self.zone.clone())
+            .unwrap()
+            .timestamp()
+    }
+
+    async fn create(
+        &self,
+        id: Uuid,
+        begin: Timestamp,
+        end: Option<Timestamp>,
+        tags: &[&str],
+    ) -> Result<(Timesheet, Applied), ServerError> {
+        self.create_in(self.project, id, begin, end, tags).await
+    }
+
+    async fn create_in(
+        &self,
+        project: i64,
+        id: Uuid,
+        begin: Timestamp,
+        end: Option<Timestamp>,
+        tags: &[&str],
+    ) -> Result<(Timesheet, Applied), ServerError> {
+        create_in(&self.client, project, self.activity, id, begin, end, tags).await
+    }
+
+    /// Starts a timer at `begin` under a fresh id.
+    async fn running(&self, begin: Timestamp) -> Timesheet {
+        self.create(Uuid::new_v4(), begin, None, &[])
+            .await
+            .unwrap()
+            .0
+    }
+
+    async fn read(&self, id: i64) -> Timesheet {
+        self.client.timesheet(id).await.unwrap()
+    }
+
+    /// Every entry on the day.
+    async fn entries(&self) -> Vec<Timesheet> {
+        let query = day_query(self.day.at(0, 0, 0, 0), self.day.at(23, 59, 59, 0));
+        self.client.timesheets(&query).await.unwrap()
+    }
+}
+
+async fn create_in(
+    client: &KimaiClient,
+    project: i64,
+    activity: i64,
+    id: Uuid,
+    begin: Timestamp,
+    end: Option<Timestamp>,
+    tags: &[&str],
+) -> Result<(Timesheet, Applied), ServerError> {
+    client
+        .create_once(
+            id,
+            &NewTimesheet {
+                project,
+                activity,
+                begin,
+                end,
+                description: None,
+                create_id: None,
+                tags,
+            },
+        )
+        .await
+}
+
+async fn zone_of(client: &KimaiClient) -> TimeZone {
+    let user = client.current_user().await.unwrap();
+    TimeZone::get(&user.timezone).unwrap_or_else(|_| panic!("a zone: {:?}", user.timezone))
+}
+
+/// A project the user can start a timer on, and an activity that goes with it,
+/// found on the server rather than assumed.
+async fn find_target(client: &KimaiClient) -> (i64, i64) {
+    let customers = client.customers().await.unwrap();
+    let activities = client.activities().await.unwrap();
+    for project in client.projects().await.unwrap() {
+        let customer_visible = customers
+            .iter()
+            .any(|customer| customer.id == project.customer && customer.visible);
+        if !project.visible || !customer_visible {
+            continue;
+        }
+        let activity = activities.iter().find(|activity| {
+            activity.visible
+                && (activity.project == Some(project.id)
+                    || (activity.project.is_none() && project.global_activities))
+        });
+        if let Some(activity) = activity {
+            return (project.id, activity.id);
+        }
+    }
+    panic!("the test account has no project with an activity to start a timer on");
+}
+
+/// Runs `scenario` against each world, saying which one it is on if it fails.
+macro_rules! contract {
+    ($name:ident) => {
+        #[tokio::test]
+        async fn $name() {
+            for world in World::all().await {
+                eprintln!("{} on {}", stringify!($name), world.label);
+                scenarios::$name(&world).await;
+            }
+        }
+    };
+}
+
+contract!(a_create_makes_the_entry);
+contract!(the_same_id_twice_makes_one_entry);
+contract!(a_running_create_ends_an_earlier_running_entry_and_clears_its_presence);
+contract!(a_create_overtaken_by_a_later_running_entry_is_saved_ended_there);
+contract!(a_running_entry_begun_the_same_second_is_ended);
+contract!(a_finished_create_ends_no_running_entry);
+contract!(the_logged_tag_is_on_the_entry);
+contract!(a_refusal_makes_nothing_and_is_refused_again);
+
+/// Only a real server has the lock the plugin takes on the user's row, so only a
+/// real server can show that it holds.
+#[tokio::test]
+async fn the_same_create_sent_five_times_at_once_makes_one_entry() {
+    let Some(world) = World::real().await else {
+        eprintln!("no SHEAVES_CONTRACT_SERVER: skipped");
+        return;
+    };
+    let id = Uuid::new_v4();
+    let begin = world.at(9, 0);
+    let attempts: Vec<_> = (0..5)
+        .map(|_| {
+            let client = world.client.clone();
+            let (project, activity) = (world.project, world.activity);
+            tokio::spawn(async move {
+                create_in(&client, project, activity, id, begin, None, &[]).await
+            })
+        })
+        .collect();
+    let mut answers = Vec::new();
+    for attempt in attempts {
+        answers.push(attempt.await.unwrap());
+    }
+
+    let entries = world.entries().await;
+    let answers: Vec<(Timesheet, Applied)> = answers
+        .into_iter()
+        .map(|answer| answer.expect("every copy gets an answer"))
+        .collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(answers.iter().all(|(entry, _)| entry.id == entries[0].id));
+    assert_eq!(
+        answers
+            .iter()
+            .filter(|(_, applied)| *applied == Applied::Now)
+            .count(),
+        1
+    );
+}
+
+mod scenarios {
+    use super::*;
+
+    /// A plain create: the entry is as asked, and the server says it made it.
+    pub async fn a_create_makes_the_entry(world: &World) {
+        let id = Uuid::new_v4();
+        let (entry, applied) = world
+            .create(id, world.at(9, 0), Some(world.at(10, 0)), &[])
+            .await
+            .unwrap();
+
+        assert_eq!(applied, Applied::Now);
+        assert_eq!(entry.begin, world.at(9, 0));
+        assert_eq!(entry.end, Some(world.at(10, 0)));
+        assert_eq!(entry.project.id, world.project);
+        assert_eq!(entry.activity.id, world.activity);
+        assert_eq!(world.entries().await.len(), 1);
+    }
+
+    /// Sheaves sent a create and never saw the answer, so it sent the same create
+    /// again, perhaps with other times. The server makes one entry, and says the
+    /// second time that the entry was made before.
+    pub async fn the_same_id_twice_makes_one_entry(world: &World) {
+        let id = Uuid::new_v4();
+
+        let (first, first_applied) = world
+            .create(id, world.at(9, 0), Some(world.at(10, 0)), &[])
+            .await
+            .unwrap();
+        let (second, second_applied) = world
+            .create(id, world.at(11, 0), Some(world.at(12, 0)), &[])
+            .await
+            .unwrap();
+
+        assert_eq!(first_applied, Applied::Now);
+        assert_eq!(second_applied, Applied::Before);
+        assert_eq!(first.id, second.id);
+        assert_eq!(second.begin, world.at(9, 0));
+        assert_eq!(second.end, Some(world.at(10, 0)));
+        assert_eq!(world.entries().await.len(), 1);
+    }
+
+    /// The user switched from one timer to another. The old timer ends where the
+    /// new one begins, and it stops being the entry that other machines see as
+    /// present.
+    pub async fn a_running_create_ends_an_earlier_running_entry_and_clears_its_presence(
+        world: &World,
+    ) {
+        let earlier = world.running(world.at(9, 0)).await;
+        world
+            .client
+            .set_meta(earlier.id, fields::PRESENCE, "the mac")
+            .await
+            .unwrap();
+        assert_eq!(
+            world.read(earlier.id).await.meta(fields::PRESENCE),
+            Some("the mac")
+        );
+
+        let created = world.running(world.at(10, 0)).await;
+
+        let ended = world.read(earlier.id).await;
+        assert_eq!(ended.end, Some(world.at(10, 0)));
+        assert_eq!(ended.meta(fields::PRESENCE), None);
+        assert!(created.end.is_none());
+        assert_eq!(world.client.active_timesheets().await.unwrap().len(), 1);
+    }
+
+    /// Another machine started a timer after this one began. The later start
+    /// wins: this create is saved already ended where that one begins, and the
+    /// later timer keeps running.
+    pub async fn a_create_overtaken_by_a_later_running_entry_is_saved_ended_there(world: &World) {
+        let later = world.running(world.at(11, 0)).await;
+
+        let created = world.running(world.at(9, 0)).await;
+
+        assert_eq!(created.end, Some(world.at(11, 0)));
+        assert!(world.read(later.id).await.end.is_none());
+    }
+
+    /// Two timers begun in the same second: the one already running is taken to
+    /// be the earlier, and ends where the new one begins.
+    pub async fn a_running_entry_begun_the_same_second_is_ended(world: &World) {
+        let same = world.running(world.at(9, 0)).await;
+
+        let created = world.running(world.at(9, 0)).await;
+
+        assert_eq!(world.read(same.id).await.end, Some(world.at(9, 0)));
+        assert!(created.end.is_none());
+        assert!(world.read(created.id).await.end.is_none());
+    }
+
+    /// Time logged after the fact, with an end, does not touch the timer that is
+    /// running.
+    pub async fn a_finished_create_ends_no_running_entry(world: &World) {
+        let running = world.running(world.at(9, 0)).await;
+
+        world
+            .create(Uuid::new_v4(), world.at(10, 0), Some(world.at(10, 30)), &[])
+            .await
+            .unwrap();
+
+        assert!(world.read(running.id).await.end.is_none());
+    }
+
+    /// Logged time carries the `logged` tag, which Kimai's own API will not
+    /// create. The server makes it if it is missing, in the same request, so the
+    /// time is not saved untagged.
+    pub async fn the_logged_tag_is_on_the_entry(world: &World) {
+        let (entry, _) = world
+            .create(
+                Uuid::new_v4(),
+                world.at(9, 0),
+                Some(world.at(10, 0)),
+                &[LOGGED],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(entry.tags, [LOGGED]);
+        assert_eq!(world.read(entry.id).await.tags, [LOGGED]);
+        if let Some(fake) = &world.fake {
+            assert!(fake.tags().iter().any(|tag| tag == LOGGED));
+        }
+    }
+
+    /// A create for a project that does not exist is refused. It makes no entry
+    /// and ends no running timer, and sent again it is refused again, since the
+    /// refusal left no id behind.
+    pub async fn a_refusal_makes_nothing_and_is_refused_again(world: &World) {
+        let running = world.running(world.at(9, 0)).await;
+        let id = Uuid::new_v4();
+        let unknown = 987_654_321;
+
+        let first = world
+            .create_in(unknown, id, world.at(10, 0), None, &[LOGGED])
+            .await;
+        let second = world
+            .create_in(unknown, id, world.at(10, 0), None, &[LOGGED])
+            .await;
+
+        assert!(
+            matches!(first, Err(ServerError::Rejected { .. })),
+            "{first:?}"
+        );
+        assert!(
+            matches!(second, Err(ServerError::Rejected { .. })),
+            "{second:?}"
+        );
+        let entries = world.entries().await;
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(world.read(running.id).await.end.is_none());
+        // The same id, sent properly, still makes its entry: nothing was recorded.
+        let (made, applied) = world
+            .create(id, world.at(10, 0), Some(world.at(11, 0)), &[])
+            .await
+            .unwrap();
+        assert_eq!(applied, Applied::Now);
+        assert_eq!(made.begin, world.at(10, 0));
+    }
+}
