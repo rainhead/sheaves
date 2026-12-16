@@ -1354,14 +1354,12 @@ mod editing {
         assert_eq!(rows[0].hours(at(0.0)), 10.0);
     }
 
-    /// The design leaves open which midnight clamps a typed total when the running
-    /// run began on an earlier day: the row's own, or today's. Moving the start
-    /// inside today, as the code does, makes the row a row of today, so the row
-    /// the user was looking at (yesterday's) changes day under them. Keeping it on
-    /// its day instead would mean it could not reach the total the user typed.
+    /// A timer running since 22:00 yesterday, set at 09:00 to two hours: the run
+    /// now holds 07:00 to now, which is today's time, so the row moves to today.
+    /// Keeping it on yesterday would mean it could not hold the total typed. The
+    /// midnight clamp only matters when the start moves earlier.
     #[tokio::test]
-    #[ignore = "the design doesn't say which midnight clamps the start of a run that began yesterday"]
-    async fn a_total_typed_on_a_run_from_yesterday_keeps_the_row_on_its_day() {
+    async fn a_total_typed_on_a_run_from_yesterday_moves_it_to_today() {
         let (fake, _) = server();
         // Since 22:00 yesterday.
         let id = insert_running(&fake, &website_development(), "", -11.0 * 60.0);
@@ -1372,10 +1370,8 @@ mod editing {
         mac.tracker.update_hours(&running, 2.0).await;
 
         let moved = fake.timesheet(id).unwrap();
-        assert_eq!(
-            CalendarDate::of(moved.begin, &zone()),
-            today().adding_days(-1)
-        );
+        assert_eq!(moved.begin, at(-120.0));
+        assert_eq!(CalendarDate::of(moved.begin, &zone()), today());
     }
 
     #[tokio::test]

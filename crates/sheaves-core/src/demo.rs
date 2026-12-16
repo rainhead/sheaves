@@ -12,12 +12,12 @@ use std::sync::Arc;
 
 use jiff::tz::TimeZone;
 
+use crate::calendar_date::CalendarDate;
 use crate::clock::{Clock, SystemClock};
 use crate::fake_kimai::{
     FAKE_TOKEN, FakeActivity, FakeCustomer, FakeKimai, FakeProject, FakeTimesheet,
 };
 use crate::kimai::Credentials;
-use crate::calendar_date::CalendarDate;
 use crate::models::{offset_by, seconds_between};
 
 /// The address the demo account is signed in at. Nothing is ever sent there.

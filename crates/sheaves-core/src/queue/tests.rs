@@ -349,6 +349,33 @@ mod stops {
         assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(45.0)));
     }
 
+    /// The reply to a stop was lost after the server saved it, and the user then
+    /// carried on the same row a minute later. The retry must know the end as its
+    /// own; taken for another machine's stop, it would end the new run where it
+    /// began.
+    #[tokio::test]
+    async fn a_retried_stop_leaves_a_run_started_since_alone() {
+        let harness = Harness::new();
+        let id = harness.insert(&website_development(), at(0.0), None);
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Server(id),
+            stopped_at: at(45.0),
+        });
+        harness.fake.fault(
+            Method::Patch,
+            &format!("timesheets/{id}"),
+            FaultKind::LoseReply,
+            1,
+        );
+        harness.drain().await;
+        let resumed = harness.insert(&website_development(), at(46.0), None);
+
+        harness.drain().await;
+
+        assert!(harness.queue.is_empty());
+        assert!(harness.fake.timesheet(resumed).unwrap().is_running());
+    }
+
     /// A create posted already ended, because a later timer won, then the user's
     /// own stop, made earlier than that: the stop stands.
     #[tokio::test]

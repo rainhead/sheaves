@@ -672,6 +672,77 @@ If time runs short, ship grouping for display, start, stop, resume and delete
 first, and leave absence trims for after the switch, telling Peter to trim in
 Kimai's web UI meanwhile.
 
+#### What phase 4 did, on 2026-12-15
+
+All of it shipped, absence trims included.
+
+**Tests run against a Kimai held in memory** (`crates/sheaves-core/src/fake_kimai.rs`),
+not against recorded responses. The sync is correct only if it suits how the
+server behaves, not only what it answers: Kimai ends the running entry at its
+own clock when another starts, refuses an end before its start, and refuses
+changes to an invoiced entry. A list of recorded answers can't do any of that,
+and two machines can't share one. The fake copies Kimai 2.75 where Sheaves
+depends on it, and can drop a connection, lose a reply after saving, or refuse
+a request. The client's own tests (`kimai/tests.rs`) still read responses
+recorded from the test server. The demo account is the same fake, filled with
+entries made relative to now, so in the demo starting and stopping timers works.
+
+**Server changes.** The Sheaves plugin saves the create id
+(`CreateIdSubscriber.php`); `local.yaml` gains the pinned settings and the four
+permissions. Each was checked through the API as `peter`. An empty value sent
+to `PATCH .../meta` is stored as empty text, which the client reads as no
+value, so that is how presence is cleared. Times with `Z` and with an offset
+are both read correctly across the change of clocks.
+
+**The questions phase 3 left open:**
+
+- *A row whose id changes.* The tracker finds the row an app names by its own
+  id first, then by any of the ids in the `runs` the app's copy lists, with
+  local ids mapped to the server ids they earned, among rows in the same
+  invoiced state.
+- *A create posted already ended.* Every drain is followed by a refresh, which
+  shows the entry as the server holds it, so the running timer goes from the
+  screen and presence stops writing to it. Nothing else was needed.
+- *More than one running entry.* Logged as a warning; presence uses the first.
+  Sheaves also reads `GET /api/config/timesheet` at sign-in and logs a warning
+  when the server allows more than one running entry, refuses times in the
+  future, or refuses overlapping entries. The apps don't show these yet.
+- *Typed totals.* A start moved earlier is clamped at the midnight of the
+  row's own day. A start moved later can cross into today: a timer running
+  since 22:00 yesterday, set at 09:00 to two hours, now runs from 07:00, and
+  its row moves to today, because that is when the time it holds fell. The
+  latest run is the one that began last; of two that began together, the one
+  still running.
+- *Budgets.* A time budget counts every entry, a running one up to now. A money
+  budget counts what the billable entries earn (`rate`). A project with both
+  shows its time budget. A page holds 500 entries and the client follows the
+  pages.
+- *A row whose runs differ.* It is billable if any run is, pending if any run
+  is, and its time of last change is its latest run's.
+- *Logging time on a day that isn't loaded.* The day is read first. Offline,
+  the entry starts at nine; it carries the `logged` tag, so an overlap isn't
+  marked.
+- *Starting on a target.* Without a note, start carries on the latest row today
+  on that target whatever its note, as in the Harvest code; with a note, only a
+  row with the same note.
+
+**A cost of the two-minute rule, accepted.** A stop that finds its entry ended
+by another machine ends a run in the same row begun up to two minutes after the
+stop, at its start, because the clocks may disagree. It can't tell that from a
+quick real restart: the Mac stops offline at 10:00, Peter carries on the same
+row on Hostess at 10:01, and when the Mac syncs, the new run ends where it
+began. Issue #69 removes the guess.
+
+**What else changed.** `Account` replaces Harvest's user and company in the
+state the apps draw: the user's name and id, the server, the time zone, the
+first weekday and the weekly hours. Kimai has no account-wide format for
+durations, so both apps show hours and minutes. The saved snapshot and queue
+are `kimai-cache.json` and `kimai-queue.json`; the Keychain item is
+`kimai-credentials`; the GNOME keyring item carries the attribute
+`service=kimai`. The Harvest era's files and logins are left where they are,
+unread, for phase 6 to drain and delete. The apps' sign-in asks for a server
+and a token; the rest of their wording still says Harvest, for phase 5.
+
 ### Phase 5: the apps, docs and a release (Mac, then Hostess)
 
 Change sign-in on the Mac and in the GNOME app to ask for the server address

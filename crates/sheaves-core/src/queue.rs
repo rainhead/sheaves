@@ -531,8 +531,12 @@ impl MutationQueue {
                         end: Some(begin),
                         ..TimesheetUpdate::default()
                     };
+                    // Remembered before it is sent: if the reply is lost after
+                    // the server saved it, a later stop must still know the end
+                    // as this queue's own.
+                    self.remember_end(running.id, begin);
                     match client.update_timesheet(running.id, &update).await {
-                        Ok(_) => self.remember_end(running.id, begin),
+                        Ok(_) => {}
                         // The server may refuse to end it (its project was hidden,
                         // say). Kimai then ends it at its own clock when this create
                         // lands, and the day view shows the overlap.
@@ -654,6 +658,11 @@ impl MutationQueue {
             return Ok(());
         };
         self.mark_attempted(head);
+        // Remembered before it is sent, so that a retry after a lost reply finds
+        // the end as its own rather than as another machine's stop. Taken for
+        // another machine's, the retry would look for a running entry in the row
+        // and could end one the user started since.
+        self.remember_end(target, end);
         let update = TimesheetUpdate {
             end: Some(end),
             ..TimesheetUpdate::default()
@@ -664,7 +673,6 @@ impl MutationQueue {
             Err(_) => false,
         };
         landed(stopped)?;
-        self.remember_end(target, end);
         // A finished entry carries nothing of presence: the stretches were only ever
         // about the timer while it ran. The stop has landed, so a failure here costs
         // only a stale field on the entry.
@@ -696,10 +704,10 @@ impl MutationQueue {
                     end: end.map(whole_second),
                     description: notes.as_deref(),
                 };
-                landed(client.update_timesheet(server_id, &update).await)?;
                 if let Some(end) = end {
                     self.remember_end(server_id, whole_second(*end));
                 }
+                landed(client.update_timesheet(server_id, &update).await)?;
             }
             Mutation::Delete { .. } => client.delete_timesheet(server_id).await?,
         }

@@ -948,6 +948,8 @@ impl TimeTracker {
         self.refresh_budgets_if_stale().await;
         let now = inner.clock.now();
         inner.update(|state| {
+            // So the rows count a running run up to now, not to the last tick.
+            state.now = now;
             state.last_synced_at = Some(now);
             state.connection = Connection::Online;
             prune_recents(state);
