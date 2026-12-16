@@ -45,6 +45,13 @@ final class ChangesController extends AbstractController
      */
     public const APPLIED = 'X-Sheaves-Applied';
 
+    /**
+     * On every answer this endpoint gives, refusals included. An answer without
+     * it came from something else, such as Kimai's router when the plugin isn't
+     * loaded, and says nothing about the change: Sheaves keeps the change.
+     */
+    public const ENDPOINT = 'X-Sheaves-Endpoint';
+
     /** How many change ids an entry keeps. The queue sends one change at a time. */
     private const KEPT_CHANGES = 20;
 
@@ -62,6 +69,14 @@ final class ChangesController extends AbstractController
 
     #[Route(methods: ['POST'], path: '/sheaves/changes', name: 'sheaves_post_change')]
     public function postAction(Request $request): Response
+    {
+        $response = $this->handle($request);
+        $response->headers->set(self::ENDPOINT, '1');
+
+        return $response;
+    }
+
+    private function handle(Request $request): Response
     {
         /** @var User $user */
         $user = $this->getUser();
@@ -128,7 +143,11 @@ final class ChangesController extends AbstractController
         if ($begin === null) {
             return $this->problem(400, 'A create needs a begin.');
         }
-        $running = !\array_key_exists('end', $fields) || $fields['end'] === null;
+        // Kimai's request decoder hands a JSON null on as empty text.
+        $running = !\array_key_exists('end', $fields) || $fields['end'] === null || $fields['end'] === '';
+        if ($running) {
+            unset($fields['end']);
+        }
         if ($running) {
             // The timer switch, as one step with the create. Kimai would end every
             // running entry at its own clock when this create lands; instead, one
@@ -199,15 +218,15 @@ final class ChangesController extends AbstractController
             $fields = ['end' => $fields['end']];
         }
         if (\array_key_exists('end', $fields)) {
-            $clears = $fields['end'] === null || $fields['end'] === '';
-            $end = $clears ? null : $this->instant($fields['end'], $user);
-            if (!$clears && $end === null) {
+            // An end is set, never taken away: Sheaves doesn't reopen an entry.
+            $end = $this->instant($fields['end'], $user);
+            if ($end === null) {
                 return $this->problem(400, 'The end is not a time.');
             }
             CreateIdSubscriber::setField(
                 $timesheet,
                 MetaFieldSubscriber::END,
-                $end === null ? null : CreateIdSubscriber::endRecord($machine, $end)
+                CreateIdSubscriber::endRecord($machine, $end)
             );
             CreateIdSubscriber::setField($timesheet, MetaFieldSubscriber::PRESENCE, null);
         }
@@ -271,7 +290,8 @@ final class ChangesController extends AbstractController
         $timesheet->setEnd($end);
         CreateIdSubscriber::setField($timesheet, MetaFieldSubscriber::PRESENCE, null);
         CreateIdSubscriber::setField($timesheet, MetaFieldSubscriber::END, CreateIdSubscriber::endRecord($machine, $end));
-        $this->service->updateTimesheet($timesheet);
+        // Saves without validation, as Kimai's own stop of running entries does.
+        $this->service->saveTimesheet($timesheet);
     }
 
     /** @param array<string, mixed> $fields */
