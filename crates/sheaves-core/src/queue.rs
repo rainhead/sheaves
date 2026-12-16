@@ -729,7 +729,7 @@ impl MutationQueue {
         // started since.
         if let Some(sent_to) = head.sent_to
             && sent_to != server_id
-            && let Some(sent) = self.written_end(sent_to)
+            && let Some(sent) = head.sent_end
         {
             match client.timesheet(sent_to).await {
                 Ok(earlier) if earlier.end == Some(sent) => {
@@ -755,7 +755,7 @@ impl MutationQueue {
         }
         let decision = match timesheet.end {
             None => end_for_running(&timesheet, stopped_at),
-            Some(end) if Some(end) == self.written_end(server_id) => {
+            Some(end) if self.wrote_end(server_id, end) => {
                 // Ended where this queue ended it: by this stop's earlier attempt, or
                 // by a create posted already ended at the start of a later timer. The
                 // user's stop stands if it came first.
@@ -858,22 +858,23 @@ impl MutationQueue {
         }
     }
 
-    fn written_end(&self, server_id: i64) -> Option<Timestamp> {
+    /// Whether this queue has written `end` to the entry. Every end it wrote is
+    /// kept, not only the latest: an end recorded for a write that then failed
+    /// before the server applied it must not hide the one the server still holds.
+    fn wrote_end(&self, server_id: i64, end: Timestamp) -> bool {
         self.state
             .lock()
             .unwrap()
             .written_ends
             .iter()
-            .rev()
-            .find(|written| written.server_id == server_id)
-            .map(|written| written.end)
+            .any(|written| written.server_id == server_id && written.end == end)
     }
 
     fn remember_end(&self, server_id: i64, end: Timestamp) {
         self.change(|state| {
             state
                 .written_ends
-                .retain(|written| written.server_id != server_id);
+                .retain(|written| !(written.server_id == server_id && written.end == end));
             state.written_ends.push(WrittenEnd { server_id, end });
             if state.written_ends.len() > HISTORY_LIMIT {
                 let excess = state.written_ends.len() - HISTORY_LIMIT;

@@ -513,6 +513,37 @@ mod stops {
         assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(20.0)));
     }
 
+    /// As above, but the first attempt at the stop is turned away before the
+    /// server applies it (the token was refused for a while). The entry still
+    /// holds the end the create was posted with, which this queue wrote, so the
+    /// retry still moves it to the user's earlier stop.
+    #[tokio::test]
+    async fn a_stop_turned_away_once_still_moves_the_end_this_queue_wrote() {
+        let harness = Harness::new();
+        harness.insert(&website_design(), at(30.0), None);
+        let local = Uuid::new_v4();
+        harness.queue.enqueue(create(local, at(0.0), None));
+        harness.drain().await;
+        let id = harness.queue.server_id(EntryId::Local(local)).unwrap();
+        harness.queue.enqueue(Mutation::Stop {
+            id: EntryId::Local(local),
+            stopped_at: at(20.0),
+        });
+        harness.fake.fault(
+            Method::Patch,
+            &format!("timesheets/{id}"),
+            FaultKind::Refuse(401),
+            1,
+        );
+        harness.drain().await;
+        assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(30.0)));
+
+        harness.drain().await;
+
+        assert!(harness.queue.is_empty());
+        assert_eq!(harness.fake.timesheet(id).unwrap().end, Some(at(20.0)));
+    }
+
     /// Another machine ended the entry and is running another run of the same
     /// row, which this stop therefore ends, and the reply was lost. The user then
     /// started a new run of the row a minute after the stop. The retry knows its
