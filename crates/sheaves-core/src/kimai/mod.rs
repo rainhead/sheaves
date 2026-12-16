@@ -32,5 +32,17 @@ pub mod fields {
 /// The request header that carries a create's local id.
 pub const CREATE_ID_HEADER: &str = "X-Sheaves-Create-Id";
 
+/// The header the Sheaves plugin's changes endpoint answers with: `yes` when the
+/// change was applied now, `no` when it had been applied before.
+pub const APPLIED_HEADER: &str = "X-Sheaves-Applied";
+
+/// Whether a change sent to the Sheaves plugin was applied by this request or
+/// by an earlier one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Applied {
+    Now,
+    Before,
+}
+
 #[cfg(test)]
 mod tests;

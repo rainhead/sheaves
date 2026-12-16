@@ -865,8 +865,7 @@ impl TimeTracker {
             }
         }
 
-        let zone = inner.state.lock().unwrap().zone.clone();
-        let report = inner.queue.drain(&inner.client, &zone).await;
+        let report = inner.queue.drain(&inner.client).await;
         let pending = inner.queue.count() as u32;
         inner.update(|state| {
             adopt(state, &report.resolved);

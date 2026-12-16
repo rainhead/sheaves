@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use url::Url;
 use uuid::Uuid;
 
-use super::CREATE_ID_HEADER;
 use super::models::{Activity, Customer, Project, Timesheet, TimesheetConfig, User, format_time};
+use super::{APPLIED_HEADER, Applied, CREATE_ID_HEADER};
 use crate::models::decode_described;
 use crate::transport::{Method, Request, Response, Transport, USER_AGENT, retry_after};
 
@@ -328,19 +328,7 @@ impl KimaiClient {
     /// Creates an entry. Without an `end` it starts a timer, and the server stops
     /// any timer already running, at the server's own clock.
     pub async fn create_timesheet(&self, new: &NewTimesheet<'_>) -> Result<Timesheet, ServerError> {
-        let mut body = serde_json::Map::new();
-        body.insert("project".into(), new.project.into());
-        body.insert("activity".into(), new.activity.into());
-        body.insert("begin".into(), format_time(new.begin).into());
-        if let Some(end) = new.end {
-            body.insert("end".into(), format_time(end).into());
-        }
-        if let Some(description) = new.description {
-            body.insert("description".into(), description.into());
-        }
-        if !new.tags.is_empty() {
-            body.insert("tags".into(), new.tags.join(",").into());
-        }
+        let body = timesheet_fields(new);
         let mut request = self.json_request("timesheets", Method::Post, &body)?;
         if let Some(id) = new.create_id {
             request
@@ -349,6 +337,33 @@ impl KimaiClient {
         }
         let response = self.perform(request).await?;
         decode(&response.body, "timesheets")
+    }
+
+    /// Creates an entry through the Sheaves plugin, at most once: `id` names the
+    /// create, and sending it again returns the entry the first attempt made,
+    /// as it is now, without making another. Without an `end` it starts a timer,
+    /// and in the same step ends a timer begun at or before `begin` at `begin`;
+    /// if a timer begun after `begin` is running, the entry is saved ended where
+    /// that one begins. A `logged` tag is made if it doesn't exist.
+    pub async fn create_once(
+        &self,
+        id: Uuid,
+        new: &NewTimesheet<'_>,
+    ) -> Result<(Timesheet, Applied), ServerError> {
+        let body = serde_json::json!({ "id": id.to_string(), "create": timesheet_fields(new) });
+        let request = self.json_request("sheaves/changes", Method::Post, &body)?;
+        let response = self.perform(request).await?;
+        let applied = match response.header(APPLIED_HEADER) {
+            Some("yes") => Applied::Now,
+            Some("no") => Applied::Before,
+            other => {
+                return Err(ServerError::Decoding {
+                    endpoint: "sheaves/changes".to_string(),
+                    detail: format!("{APPLIED_HEADER} was {other:?}"),
+                });
+            }
+        };
+        Ok((decode(&response.body, "sheaves/changes")?, applied))
     }
 
     /// Changes the fields of entry `id` that `update` sets. Sending the same update
@@ -548,6 +563,24 @@ fn visible_or_not() -> [(&'static str, String); 1] {
 /// seconds, and no offset.
 fn wall_clock(time: DateTime) -> String {
     time.strftime("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
+/// A new entry's fields, as Kimai's create takes them.
+fn timesheet_fields(new: &NewTimesheet<'_>) -> serde_json::Map<String, serde_json::Value> {
+    let mut body = serde_json::Map::new();
+    body.insert("project".into(), new.project.into());
+    body.insert("activity".into(), new.activity.into());
+    body.insert("begin".into(), format_time(new.begin).into());
+    if let Some(end) = new.end {
+        body.insert("end".into(), format_time(end).into());
+    }
+    if let Some(description) = new.description {
+        body.insert("description".into(), description.into());
+    }
+    if !new.tags.is_empty() {
+        body.insert("tags".into(), new.tags.join(",").into());
+    }
+    body
 }
 
 fn decode<T: DeserializeOwned>(data: &[u8], endpoint: &str) -> Result<T, ServerError> {

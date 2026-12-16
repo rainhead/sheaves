@@ -15,15 +15,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jiff::Timestamp;
-use jiff::civil::Time;
-use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::calendar_date::CalendarDate;
 use crate::clock::Clock;
 use crate::kimai::{
-    KimaiClient, NewTimesheet, ServerError, Timesheet, TimesheetQuery, TimesheetUpdate, fields,
+    Applied, KimaiClient, NewTimesheet, ServerError, Timesheet, TimesheetUpdate, fields,
 };
 use crate::models::seconds_between;
 use crate::persistence;
@@ -397,9 +394,8 @@ impl MutationQueue {
     }
 
     /// Sends queued mutations to the server in order, stopping at the first
-    /// retryable failure. `zone` is the Kimai user's time zone, which the server
-    /// reads its list's bounds in.
-    pub async fn drain(&self, client: &KimaiClient, zone: &TimeZone) -> DrainReport {
+    /// retryable failure.
+    pub async fn drain(&self, client: &KimaiClient) -> DrainReport {
         // The loop awaits the network, so a second caller can arrive partway
         // through. Two drains would read the same first mutation, send it twice, and
         // then each remove one, duplicating a mutation and losing its successor.
@@ -426,7 +422,7 @@ impl MutationQueue {
                     // the moment it lands, and the stop takes its place as an
                     // ordinary mutation with ordinary retries.
                     let local = *local;
-                    match self.deliver_create(&head, client, zone).await {
+                    match self.deliver_create(&head, client).await {
                         Ok(Created::Withdrawn) => {
                             self.change(|state| {
                                 if state.pending.first().map(|queued| queued.id) == Some(head.id) {
@@ -545,19 +541,19 @@ impl MutationQueue {
         (deleted, stopped)
     }
 
-    /// Delivers the create at the head of the queue, once.
+    /// Delivers the create at the head of the queue, once, through the Sheaves
+    /// plugin's changes endpoint (phase 4b in `docs/kimai-port.md`).
     ///
-    /// A create sent before, whose fate is unknown, is looked for by the id it
-    /// carried, which the server saved with it. A running create first ends the
-    /// timer running on the server, at this create's start, which is when the user
-    /// switched; Kimai would otherwise end it at its own clock, whenever the request
-    /// arrives. A timer someone started after this one began wins from its start:
-    /// this create is posted already ended there.
+    /// The create's local id names it to the server, which applies it at most
+    /// once: sent again after a lost reply, it returns the entry the first
+    /// attempt made. A running create switches the timer on the server in the
+    /// same step: a timer running since before it ends at its start, which is when
+    /// the user switched, and one started after it wins from its start, so this
+    /// one is saved already ended there.
     async fn deliver_create(
         &self,
         head: &Queued,
         client: &KimaiClient,
-        zone: &TimeZone,
     ) -> Result<Created, ServerError> {
         let Mutation::Create {
             local,
@@ -571,144 +567,67 @@ impl MutationQueue {
             unreachable!("deliver_create takes a create");
         };
         let begin = whole_second(*begin);
-        if head.attempted_at.is_some() {
-            let found = self
-                .find_created(*local, begin, client, zone)
-                .await
-                .map_err(kept_for_later)?;
-            if let Some(timesheet) = found {
-                log::info!(
-                    "found entry {} from an earlier attempt; not posting again",
-                    timesheet.id
-                );
-                // Posted already ended, by this queue: a later stop must know that
-                // end as its own, not as another machine's.
-                if let Some(sent) = head.sent_end
-                    && timesheet.end == Some(sent)
-                {
-                    self.remember_end(timesheet.id, sent);
-                }
-                // Wanted ended but found running: end it as the user did. Found
-                // ended though wanted running: someone stopped it since, and that
-                // stands.
-                let follow_up = match end {
-                    Some(end) if timesheet.is_running() => Some(Mutation::Stop {
-                        id: EntryId::Server(timesheet.id),
-                        stopped_at: *end,
-                    }),
-                    _ => None,
-                };
-                return Ok(Created::Landed(Box::new(timesheet), follow_up));
-            }
-        }
-
         let mut post_end = end.map(whole_second);
         // Deleted or stopped later in the queue, after an attempt that kept it from
-        // being amended: posted running, it would end another machine's timer for
-        // time the user then took back. Withdrawn, or posted already ended, it
-        // touches nothing else, as it would had the stop been folded into it.
+        // being amended. Posted running, it would end another machine's timer for
+        // time the user then took back; posted already ended, it touches nothing
+        // else, as it would had the stop been folded into it.
         let (deleted, stopped) = self.later_changes(*local);
         if deleted {
-            log::info!("not posting a create the user deleted since");
-            return Ok(Created::Withdrawn);
-        }
-        if post_end.is_none()
+            if head.attempted_at.is_none() {
+                log::info!("not posting a create the user deleted since");
+                return Ok(Created::Withdrawn);
+            }
+            // It may have landed. Sent again, ended where it began, it either
+            // returns the entry the first attempt made or makes one that ends no
+            // other timer; the queued delete then removes it.
+            post_end = Some(begin);
+        } else if post_end.is_none()
             && let Some(stopped) = stopped
         {
             post_end = Some(whole_second(stopped).max(begin));
         }
-        if post_end.is_none() {
-            for running in client.active_timesheets().await.map_err(kept_for_later)? {
-                if running.begin < begin {
-                    let update = TimesheetUpdate {
-                        end: Some(begin),
-                        ..TimesheetUpdate::default()
-                    };
-                    // Remembered before it is sent: if the reply is lost after
-                    // the server saved it, a later stop must still know the end
-                    // as this queue's own.
-                    self.remember_end(running.id, begin);
-                    match client.update_timesheet(running.id, &update).await {
-                        Ok(_) => {}
-                        // The server may refuse to end it (its project was hidden,
-                        // say). Kimai then ends it at its own clock when this create
-                        // lands, and the day view shows the overlap.
-                        Err(error) if !error.is_transient() => log::info!(
-                            "could not end entry {} where the user switched: {error}",
-                            running.id
-                        ),
-                        Err(error) => return Err(error),
-                    }
-                } else if running.begin > begin {
-                    post_end = Some(post_end.map_or(running.begin, |end| end.min(running.begin)));
-                }
-            }
-        }
-        // Without the tag, logged time is still the user's time: it is posted
-        // untagged, and the day view marks an overlap it shouldn't, rather than
-        // the entry being lost because a tag could not be made.
-        let tagged = *logged
-            && match client.ensure_tag(LOGGED_TAG).await {
-                Ok(()) => true,
-                Err(error)
-                    if error.is_transient()
-                        || matches!(
-                            error,
-                            ServerError::Unauthorized | ServerError::NotConfigured
-                        ) =>
-                {
-                    return Err(error);
-                }
-                Err(error) => {
-                    log::warn!("posting logged time without its tag: {error}");
-                    false
-                }
-            };
         self.mark_sent(head, None, post_end);
-        let tags: &[&str] = if tagged { &[LOGGED_TAG] } else { &[] };
-        let timesheet = client
-            .create_timesheet(&NewTimesheet {
-                project: target.project.id,
-                activity: target.task.id,
-                begin,
-                end: post_end,
-                description: Some(notes.as_str()).filter(|notes| !notes.is_empty()),
-                create_id: Some(*local),
-                tags,
-            })
+        let tags: &[&str] = if *logged { &[LOGGED_TAG] } else { &[] };
+        let (timesheet, applied) = client
+            .create_once(
+                *local,
+                &NewTimesheet {
+                    project: target.project.id,
+                    activity: target.task.id,
+                    begin,
+                    end: post_end,
+                    description: Some(notes.as_str()).filter(|notes| !notes.is_empty()),
+                    create_id: None,
+                    tags,
+                },
+            )
             .await?;
-        if let Some(end) = post_end {
-            self.remember_end(timesheet.id, end);
+        if applied == Applied::Before {
+            log::info!(
+                "entry {} was made by an earlier attempt; not made again",
+                timesheet.id
+            );
         }
-        Ok(Created::Landed(Box::new(timesheet), None))
-    }
-
-    /// The entry a create sent before saved, found by the id it carried. It is
-    /// looked for from the day before the create's start to the day after, since
-    /// another machine may have moved it since.
-    async fn find_created(
-        &self,
-        local: Uuid,
-        begin: Timestamp,
-        client: &KimaiClient,
-        zone: &TimeZone,
-    ) -> Result<Option<Timesheet>, ServerError> {
-        let day = CalendarDate::of(begin, zone);
-        let query = TimesheetQuery {
-            begin: Some(day.adding_days(-1).civil().to_datetime(Time::midnight())),
-            end: Some(
-                day.adding_days(1)
-                    .civil()
-                    .to_datetime(Time::constant(23, 59, 59, 0)),
-            ),
-            ..TimesheetQuery::default()
+        // The end this create gave the entry is this queue's own, whether it was
+        // sent or the server chose it because a later timer won; a later stop must
+        // know it as such, not as another machine's.
+        if let Some(entry_end) = timesheet.end
+            && (applied == Applied::Now || Some(entry_end) == head.sent_end)
+        {
+            self.remember_end(timesheet.id, entry_end);
+        }
+        // Made running by an earlier attempt, though the user has since ended it:
+        // end it as they did. Found ended though wanted running: someone stopped
+        // it since, and that stands.
+        let follow_up = match post_end {
+            Some(post_end) if timesheet.is_running() => Some(Mutation::Stop {
+                id: EntryId::Server(timesheet.id),
+                stopped_at: post_end,
+            }),
+            _ => None,
         };
-        let wanted = local.to_string();
-        Ok(client
-            .timesheets(&query)
-            .await?
-            .into_iter()
-            .find(|timesheet| timesheet.meta(fields::CREATE_ID) == Some(wanted.as_str())))
+        Ok(Created::Landed(Box::new(timesheet), follow_up))
     }
 
     /// Delivers a stop, after reading the entry back. See the design for the

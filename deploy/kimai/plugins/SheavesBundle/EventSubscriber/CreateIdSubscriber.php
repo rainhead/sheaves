@@ -22,6 +22,12 @@ final class CreateIdSubscriber implements EventSubscriberInterface
 {
     public const HEADER = 'X-Sheaves-Create-Id';
 
+    /** Where `ChangesController` leaves the id of a create sent in its body. */
+    public const ATTRIBUTE = '_sheaves_create_id';
+
+    /** A UUID, as Sheaves makes them. */
+    public const PATTERN = '/^[0-9a-fA-F-]{32,36}$/';
+
     public function __construct(private readonly RequestStack $requests)
     {
     }
@@ -41,9 +47,12 @@ final class CreateIdSubscriber implements EventSubscriberInterface
         foreach ([MetaFieldSubscriber::CREATE_ID, MetaFieldSubscriber::PRESENCE] as $name) {
             $timesheet->getMetaField($name)?->setValue(null);
         }
-        $id = $this->requests->getMainRequest()?->headers->get(self::HEADER);
+        // From the changes endpoint, which carries it in the body, or from the
+        // header Sheaves sends with Kimai's own create.
+        $main = $this->requests->getMainRequest();
+        $id = $main?->attributes->get(self::ATTRIBUTE) ?? $main?->headers->get(self::HEADER);
         // Sheaves sends a UUID. Anything else is left alone rather than stored.
-        if ($id === null || preg_match('/^[0-9a-fA-F-]{32,36}$/', $id) !== 1) {
+        if (!\is_string($id) || preg_match(self::PATTERN, $id) !== 1) {
             return;
         }
         $field = $timesheet->getMetaField(MetaFieldSubscriber::CREATE_ID);

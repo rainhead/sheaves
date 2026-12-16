@@ -1,0 +1,6 @@
+# Kimai imports this file for each plugin (Kernel::configureRoutes). The prefix
+# puts the routes under Kimai's API firewall, which authenticates API tokens.
+sheaves_api:
+    resource: ../../Controller/
+    type: attribute
+    prefix: /api

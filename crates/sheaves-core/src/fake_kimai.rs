@@ -466,6 +466,7 @@ impl FakeKimai {
                 Err(response) => response,
             },
             (Method::Post, ["timesheets"]) => self.create(state, user, call),
+            (Method::Post, ["sheaves", "changes"]) => self.change(state, user, call),
             (Method::Post, ["tags"]) => {
                 let name = call.body["name"].as_str().unwrap_or_default().to_string();
                 if state.tags.contains(&name) {
@@ -613,6 +614,77 @@ impl FakeKimai {
             ("X-Per-Page".to_string(), size.to_string()),
         ];
         response
+    }
+
+    /// The Sheaves plugin's `POST /api/sheaves/changes`
+    /// (`deploy/kimai/plugins/SheavesBundle/Controller/ChangesController.php`):
+    /// a change applied at most once, by its id. Only a create so far. The whole
+    /// of it runs under the state's lock, as the plugin's runs under a lock on
+    /// the user's row.
+    fn change(&self, state: &mut FakeState, user: &FakeUser, call: &FakeCall) -> Response {
+        let Some(id) = call.body["id"].as_str().filter(|id| is_uuid(id)) else {
+            return reply(
+                400,
+                json!({"code": 400, "message": "A change needs an id, a UUID."}),
+            );
+        };
+        let id = id.to_lowercase();
+        let Some(fields) = call.body.get("create").filter(|fields| fields.is_object()) else {
+            return reply(400, json!({"code": 400, "message": "Unknown change"}));
+        };
+        let zone = Self::zone_of(user);
+        let existing = state
+            .timesheets
+            .values()
+            .filter(|timesheet| timesheet.user == user.id)
+            .find(|timesheet| timesheet.meta.get(fields::CREATE_ID) == Some(&id))
+            .cloned();
+        if let Some(existing) = existing {
+            return applied(
+                reply(200, self.timesheet_json(state, &existing, &zone, false)),
+                "no",
+            );
+        }
+        let mut fields = fields.clone();
+        let begin = fields["begin"].as_str().and_then(|text| parse(text, user));
+        if let Some(begin) = begin.map(truncate)
+            && fields["end"].is_null()
+        {
+            // The timer switch: a running entry begun at or before this create
+            // ends where it begins; one begun after it means this create was
+            // overtaken, and is saved ended where that one begins.
+            let running: Vec<FakeTimesheet> = state
+                .timesheets
+                .values()
+                .filter(|other| other.user == user.id && other.is_running())
+                .cloned()
+                .collect();
+            let later = running
+                .iter()
+                .filter(|other| other.begin > begin)
+                .map(|other| other.begin)
+                .min();
+            for other in running.iter().filter(|other| other.begin <= begin) {
+                let ended = state.timesheets.get_mut(&other.id).expect("listed above");
+                ended.end = Some(begin);
+                ended.meta.remove(fields::PRESENCE);
+            }
+            if let Some(later) = later {
+                fields["end"] = json!(later.to_string());
+            }
+        }
+        let logged = fields["tags"]
+            .as_str()
+            .is_some_and(|tags| tags.split(',').any(|tag| tag.trim() == "logged"));
+        if logged && !state.tags.iter().any(|tag| tag == "logged") {
+            state.tags.push("logged".to_string());
+        }
+        let inner = FakeCall {
+            body: fields,
+            create_id: Some(id),
+            ..call.clone()
+        };
+        applied(self.create(state, user, &inner), "yes")
     }
 
     fn create(&self, state: &mut FakeState, user: &FakeUser, call: &FakeCall) -> Response {
@@ -864,6 +936,18 @@ impl Transport for FakeKimai {
         }
         self.answer(&request)
     }
+}
+
+/// Marks a successful answer of the changes endpoint with whether the change
+/// was applied now (`yes`) or before (`no`).
+fn applied(mut response: Response, applied: &str) -> Response {
+    if (200..300).contains(&response.status) {
+        response.headers.push((
+            crate::kimai::APPLIED_HEADER.to_string(),
+            applied.to_string(),
+        ));
+    }
+    response
 }
 
 fn reply(status: u16, body: Value) -> Response {

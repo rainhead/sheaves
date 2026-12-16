@@ -39,7 +39,7 @@ impl Harness {
     }
 
     async fn drain(&self) -> DrainReport {
-        self.queue.drain(&self.client, &zone()).await
+        self.queue.drain(&self.client).await
     }
 
     fn insert(&self, target: &TimerTarget, begin: Timestamp, end: Option<Timestamp>) -> i64 {
