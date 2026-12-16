@@ -17,3 +17,25 @@ kimai:
             # Editing a row's total in Sheaves lengthens its latest entry, which
             # can overlap the next one. Never turn this off.
             allow_overlapping_records: true
+            # Sheaves relies on each of these; docs/kimai-port.md (phase 3) says
+            # why. Kimai's defaults allow them already, but the admin's settings
+            # page can change them, so they are written down here too. A value
+            # saved on that page overrides this file, so don't change them there.
+            allow_future_times: true
+            allow_zero_duration: true
+            # Ending a timer on a project over its budget would otherwise be
+            # refused, and Sheaves would discard the stop.
+            allow_overbooking_budget: true
+            # No limit on how long a timer may run.
+            long_running_duration: 0
+        # Sheaves keeps one timer running, and stops it itself, at the moment the
+        # user switched.
+        active_entries:
+            hard_limit: 1
+    permissions:
+        roles:
+            # Kimai's own list for an ordinary user, then what Sheaves needs to
+            # read as Peter: project budgets in money and in time, what each
+            # timesheet earns, and the weekly hours in his preferences (which
+            # Kimai checks under the name contract_other_profile).
+            ROLE_USER: ['view_team_member', 'time_team_project', 'create_tag', 'view_reporting', 'budget_project', 'time_project', 'view_rate_own_timesheet', 'contract_other_profile']
