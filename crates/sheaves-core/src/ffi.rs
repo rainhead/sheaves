@@ -189,7 +189,7 @@ impl TrackerState {
 
 #[uniffi::export]
 impl CalendarDate {
-    /// The ISO 8601 text Harvest reads, such as `2026-08-29`.
+    /// The ISO 8601 date text, such as `2026-08-29`.
     pub fn iso(&self) -> String {
         self.to_string()
     }
@@ -373,7 +373,7 @@ fn swift_core_notice(unsent: usize) -> Option<String> {
         };
         let count = if unsent == 1 { "1 ".to_string() } else { String::new() };
         format!(
-            "{count}{changes} made in an earlier version of Sheaves {were} never sent to Harvest. Open that version until it syncs, then come back to this one."
+            "{count}{changes} made in an earlier version of Sheaves {were} never sent. Open that version until it syncs, then come back to this one."
         )
     })
 }

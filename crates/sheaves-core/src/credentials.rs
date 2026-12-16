@@ -22,7 +22,7 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for CredentialError {
     }
 }
 
-/// Who the app is connected as: the credentials, and the Harvest user they were
+/// Who the app is connected as: the credentials, and the Kimai user they were
 /// verified to belong to.
 ///
 /// The one durable record of the connection. The queue's owner and the cached user
@@ -32,7 +32,7 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for CredentialError {
 pub struct Login {
     pub credentials: Credentials,
     /// `None` for a login saved before user ids were recorded; the tracker asks
-    /// Harvest once and saves it.
+    /// Kimai once and saves it.
     pub user_id: Option<i64>,
 }
 

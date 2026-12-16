@@ -3,7 +3,7 @@
 //!
 //! Kimai keeps each run of a timer as its own entry, with a start and an end. The
 //! day view shows rows instead: the day's runs on one project and task with one
-//! note, added up, as Harvest showed a day's entry. A [`Run`] is one Kimai entry
+//! note, added up, as the time tracker this one replaced showed a day's entry. A [`Run`] is one Kimai entry
 //! as the tracker holds it; a [`TrackedEntry`] is a row, built from runs by
 //! [`rows`]. The queue and presence deal in runs; the apps in rows.
 

@@ -140,8 +140,8 @@ final class StatusItemController {
 
     private static func symbolName(for activity: TimeTracker.Activity) -> String {
         switch activity {
-        // Stop, not pause: Harvest calls it stopping, and so does every other
-        // place in Sheaves, the entry rows and quick entry among them.
+        // Stop, not pause: that is the word everywhere in Sheaves, the entry rows
+        // and quick entry among them.
         case .running: "stop.fill"
         case .recent: "play.fill"
         // Not reached: `icon(for:)` draws idle from the asset catalog.

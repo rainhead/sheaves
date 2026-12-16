@@ -55,7 +55,7 @@ struct ProjectList: View {
 
     private var emptyMessage: String {
         query.trimmingCharacters(in: .whitespaces).isEmpty
-            ? "No projects yet — sync with Harvest."
+            ? "No projects yet — sync with Kimai."
             : "No project or task matches."
     }
 

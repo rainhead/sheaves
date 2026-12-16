@@ -92,10 +92,10 @@ struct EntryRow: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("\(entry.hours(asOf: tracker.now).formattedHours(format)) on \(entry.task.name) will be removed from Harvest. This cannot be undone.")
+            Text("\(entry.hours(asOf: tracker.now).formattedHours(format)) on \(entry.task.name) will be removed from Kimai. This cannot be undone.")
         }
         // Play on a past entry usually means "do that work now", not "backfill an
-        // old day" — so it asks, the way Harvest's own app does. Both choices are
+        // old day" — so it asks, the way Kimai's own pages do. Both choices are
         // spelled out because neither is a cancel: one starts a fresh timer today
         // with the same project, task and notes; the other genuinely reopens the
         // old day.
@@ -141,7 +141,7 @@ struct EntryRow: View {
         }
     }
 
-    /// Asks rather than deletes, on every path. Harvest has no undo for this.
+    /// Asks rather than deletes, on every path. Kimai has no undo for this.
     private func requestDelete() {
         guard !entry.isLocked else { return }
         isConfirmingDelete = true
@@ -171,7 +171,7 @@ struct EntryRow: View {
         parts.append(spokenDuration)
         if entry.isRunning { parts.append("timer running") }
         if entry.isPending { parts.append("waiting to sync") }
-        if entry.isLocked { parts.append("locked, approved or invoiced") }
+        if entry.isLocked { parts.append("locked, invoiced") }
         return parts.joined(separator: ", ")
     }
 
@@ -233,7 +233,7 @@ struct EntryRow: View {
     private var duration: some View {
         HStack(spacing: 4) {
             if entry.isPending {
-                // A local change Harvest has not acknowledged yet.
+                // A local change Kimai has not acknowledged yet.
                 Image(systemName: "arrow.trianglehead.2.clockwise.rotate.90")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -243,7 +243,7 @@ struct EntryRow: View {
                 Image(systemName: "lock.fill")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                    .help("Approved or invoiced — Harvest won’t accept changes")
+                    .help("Invoiced — Kimai won’t accept changes")
             }
             if isEditingHours {
                 TextField("0:00", text: $draftHours)

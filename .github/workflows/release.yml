@@ -105,7 +105,7 @@ jobs:
           ```
 
           The signature also changes with every build, so macOS treats each release as a
-          different app and asks again for Keychain access to the Harvest token.
+          different app and asks again for Keychain access to the Kimai token.
           NOTES
           # Unquoted, for the tag: so no backticks, which the shell would run.
           cat >> "$notes" <<NOTES

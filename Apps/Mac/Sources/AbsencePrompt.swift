@@ -72,7 +72,7 @@ final class AbsencePromptController {
     }
 
     /// Takes the question down once it no longer applies: another machine trimmed
-    /// the timer, which this Mac sees at its next look at Harvest, or the timer
+    /// the timer, which this Mac sees at its next look at Kimai, or the timer
     /// was stopped somewhere. Asking anyway would trim the same absence twice.
     private func withdrawWhenAnsweredElsewhere(_ absence: Absence) {
         withObservationTracking {

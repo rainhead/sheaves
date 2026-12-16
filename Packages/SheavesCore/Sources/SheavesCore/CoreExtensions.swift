@@ -69,7 +69,7 @@ public extension Absence {
 }
 
 extension CalendarDate: CustomStringConvertible, Comparable {
-    /// The ISO 8601 text Harvest reads. Not locale-aware, deliberately.
+    /// The ISO 8601 date text, such as `2026-08-29`. Not locale-aware, deliberately: it is for files and logs, never for a person.
     public var description: String { iso() }
 
     public static func < (lhs: CalendarDate, rhs: CalendarDate) -> Bool {

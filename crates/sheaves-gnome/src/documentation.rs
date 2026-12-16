@@ -51,7 +51,7 @@ pub fn render(directory: PathBuf) -> glib::ExitCode {
         let failed = failed.clone();
         glib::spawn_future_local(async move {
             tracker.sync().await;
-            // The demo account has no change waiting to reach Harvest, so the
+            // The demo account has no change waiting to reach Kimai, so the
             // picture marks one entry as having one.
             let mut snapshot = tracker.snapshot();
             if let Some(entry) = snapshot

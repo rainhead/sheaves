@@ -62,7 +62,7 @@ pub struct Window {
 }
 
 /// The entry that ⌫ or Delete asks to delete when the row at `index` has the
-/// keyboard. A locked entry can't be deleted, in Harvest or here, as on the Mac.
+/// keyboard. A locked entry can't be deleted, in Kimai or here, as on the Mac.
 /// Whether a shortcut modifier is held. Caps Lock and Num Lock are not
 /// shortcuts, and with either on `state` is never empty.
 fn has_shortcut_modifier(state: gdk::ModifierType) -> bool {
@@ -457,16 +457,16 @@ impl Window {
             // Beside the duration, as on the Mac, so the text of every row starts
             // at the same place.
             if entry.is_pending {
-                // A local change Harvest has not acknowledged yet.
+                // A local change Kimai has not acknowledged yet.
                 let waiting = gtk::Image::from_icon_name("emblem-synchronizing-symbolic");
                 waiting.set_tooltip_text(Some("Waiting to sync"));
                 waiting.add_css_class("dim-label");
                 row.add_suffix(&waiting);
             }
             if entry.is_locked {
-                // Approved or invoiced in Harvest: it can be looked at, not changed.
+                // Invoiced in Kimai: it can be looked at, not changed.
                 let lock = gtk::Image::from_icon_name("changes-prevent-symbolic");
-                lock.set_tooltip_text(Some("Approved or invoiced — Harvest won’t accept changes"));
+                lock.set_tooltip_text(Some("Invoiced — Kimai won’t accept changes"));
                 lock.add_css_class("dim-label");
                 row.add_suffix(&lock);
             }
@@ -661,9 +661,9 @@ pub fn status_words(status: &SyncStatus, now: jiff::Timestamp) -> String {
 /// The sentence the Mac's panel gives when there is no token.
 pub const NEEDS_TOKEN: &str = "Sheaves needs a personal access token before it can track anything.";
 
-/// Shown where the project list would be when Harvest has sent none.
+/// Shown where the project list would be when Kimai has sent none.
 pub fn no_projects_label() -> gtk::Label {
-    let label = gtk::Label::new(Some("No projects yet — sync with Harvest."));
+    let label = gtk::Label::new(Some("No projects yet — sync with Kimai."));
     label.add_css_class("dim-label");
     label.set_visible(false);
     label
@@ -706,11 +706,11 @@ impl SyncFooter {
         });
         self.label
             .set_label(&status_words(&status, snapshot.state.now));
-        // As on the Mac: why Harvest is unreachable, or what offline means.
+        // As on the Mac: why Kimai is unreachable, or what offline means.
         self.widget
             .set_tooltip_text(Some(&match &snapshot.state.connection {
                 Connection::Offline { reason } => reason.clone(),
-                _ => "Sheaves keeps working offline and sends changes when Harvest is reachable."
+                _ => "Sheaves keeps working offline and sends changes when Kimai is reachable."
                     .to_string(),
             }));
     }

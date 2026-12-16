@@ -381,7 +381,7 @@ struct DayView: View {
 /// when the list is empty, because an empty day and a failed load look identical.
 struct FailureBanner: View {
     let reason: String
-    /// Asks Harvest again. Only a failure that trying again can fix offers it.
+    /// Asks Kimai again. Only a failure that trying again can fix offers it.
     var retry: (() -> Void)?
 
     var body: some View {
@@ -405,7 +405,7 @@ struct FailureBanner: View {
     }
 }
 
-/// One line describing whether Harvest and Sheaves agree yet.
+/// One line describing whether Kimai and Sheaves agree yet.
 struct SyncStatusLabel: View {
     @Environment(TimeTracker.self) private var tracker
 
@@ -450,7 +450,7 @@ struct SyncStatusLabel: View {
 
     private var detail: String {
         if case .offline(let reason) = tracker.connection { return reason }
-        return "Sheaves keeps working offline and sends changes when Harvest is reachable."
+        return "Sheaves keeps working offline and sends changes when Kimai is reachable."
     }
 }
 
@@ -463,7 +463,7 @@ struct ConnectPrompt: View {
             Image(systemName: "clock.badge.questionmark")
                 .font(.largeTitle)
                 .foregroundStyle(.secondary)
-            Text("Connect to Harvest")
+            Text("Connect to Kimai")
                 .font(.headline)
             Text("Sheaves needs a personal access token before it can track anything.")
                 .font(.caption)

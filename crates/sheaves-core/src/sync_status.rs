@@ -1,4 +1,4 @@
-//! Whether Harvest and Sheaves agree yet, as the footer of each shell says it.
+//! Whether Kimai and Sheaves agree yet, as the footer of each shell says it.
 //!
 //! The core decides which state applies and what the counts are. The shells
 //! word it in the locale (a relative time such as "3 minutes ago" is theirs to
@@ -17,7 +17,7 @@ pub enum SyncStatus {
     /// No token yet.
     NotConnected,
     Connecting,
-    /// Harvest cannot be reached; `queued` changes wait for it.
+    /// Kimai cannot be reached; `queued` changes wait for it.
     Offline {
         queued: u32,
     },
@@ -37,11 +37,11 @@ pub enum SyncStatus {
 /// How the shell colours the dot beside the words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum SyncTone {
-    /// In step with Harvest: green.
+    /// In step with Kimai: green.
     Good,
     /// Working on it, or changes waiting: yellow.
     Working,
-    /// Harvest cannot be reached: orange.
+    /// Kimai cannot be reached: orange.
     Warning,
     /// Nothing to report yet: grey.
     Idle,

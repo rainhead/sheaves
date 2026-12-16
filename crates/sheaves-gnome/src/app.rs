@@ -313,7 +313,7 @@ impl Shell {
         self.window.render(&snapshot);
         self.quick.render(&snapshot);
         // Takes the question down once it no longer applies: another machine
-        // trimmed the timer, which this one sees at its next look at Harvest, or
+        // trimmed the timer, which this one sees at its next look at Kimai, or
         // it was stopped somewhere. Asking anyway would trim the same absence
         // twice.
         let withdrawn = match &*self.prompt.borrow() {
