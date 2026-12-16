@@ -622,10 +622,9 @@ fn heading(text: &str) -> gtk::Label {
     label
 }
 
-/// The format for durations. Kimai has no account-wide one, so Sheaves shows
-/// hours and minutes, as the Harvest account it replaced did.
-pub fn hours_format(_snapshot: &TrackerSnapshot) -> HoursFormat {
-    HoursFormat::HoursMinutes
+/// The format for durations, as the core decides it for the signed-in account.
+pub fn hours_format(snapshot: &TrackerSnapshot) -> HoursFormat {
+    HoursFormat::for_account(snapshot.state.account.as_ref())
 }
 
 /// The project and its client on the first line, and the notes beneath:

@@ -542,6 +542,30 @@ mod stops {
         assert!(harness.fake.timesheet(resumed).unwrap().is_running());
     }
 
+    /// A new timer looks for the one it replaces before it is posted. Kimai
+    /// refusing that read says nothing about the create, which must wait for the
+    /// next drain and not be thrown away.
+    #[tokio::test]
+    async fn a_start_whose_read_of_the_running_timer_is_refused_waits_for_the_next_drain() {
+        let harness = Harness::new();
+        harness.queue.enqueue(create(Uuid::new_v4(), at(0.0), None));
+        harness
+            .fake
+            .fault(Method::Get, "timesheets/active", FaultKind::Refuse(403), 1);
+
+        let first = harness.drain().await;
+
+        assert!(first.discarded.is_empty());
+        assert!(first.stopped_with.is_some());
+        assert_eq!(harness.queue.count(), 1);
+        assert!(harness.fake.timesheets().is_empty());
+
+        harness.drain().await;
+
+        assert!(harness.queue.is_empty());
+        assert_eq!(harness.fake.timesheets().len(), 1);
+    }
+
     /// Kimai refuses to read the entry back, with an error that says nothing
     /// about the stop. The stop waits for the next drain instead of being thrown
     /// away.

@@ -100,10 +100,9 @@ public extension Activity {
 }
 
 public extension HoursFormat {
-    /// Kimai has no account-wide format, so Sheaves shows hours and minutes, as
-    /// the Harvest account it replaced did.
+    /// The core decides the format; this only asks.
     init(account: Account?) {
-        self = .hoursMinutes
+        self = hoursFormat(account: account)
     }
 }
 

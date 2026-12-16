@@ -39,7 +39,9 @@ use crate::queue::MutationQueue;
 use crate::snapshot::SnapshotStore;
 use crate::sync_status::{SyncStatus, SyncTone};
 use crate::tracked_entry::{EntryId, ProjectTargets, TimerTarget, TrackedEntry};
-use crate::tracker::{Activity, ConnectError, Connection, PowerState, TimeTracker, TrackerState};
+use crate::tracker::{
+    Account, Activity, ConnectError, Connection, PowerState, TimeTracker, TrackerState,
+};
 use crate::transport::{HttpTransport, Transport};
 
 // MARK: Methods on records
@@ -224,6 +226,13 @@ pub fn calendar_today() -> CalendarDate {
 #[uniffi::export]
 pub fn calendar_day_of(instant: Timestamp) -> CalendarDate {
     CalendarDate::of(instant, &jiff::tz::TimeZone::system())
+}
+
+/// The format to show the signed-in account's durations in; see
+/// [`HoursFormat::for_account`].
+#[uniffi::export]
+pub fn hours_format(account: Option<Account>) -> HoursFormat {
+    HoursFormat::for_account(account.as_ref())
 }
 
 #[uniffi::export]

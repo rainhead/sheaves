@@ -34,7 +34,9 @@ pub(crate) fn seconds_between(from: Timestamp, to: Timestamp) -> f64 {
 
 /// `instant` moved by `seconds`, which may be fractional or negative.
 pub(crate) fn offset_by(instant: Timestamp, seconds: f64) -> Timestamp {
-    let nanos = instant.as_nanosecond() + (seconds * 1e9).round() as i128;
+    let nanos = instant
+        .as_nanosecond()
+        .saturating_add((seconds * 1e9).round() as i128);
     // Past the end of the calendar, the latest time there is, not a panic: the
     // callers clamp to a day.
     Timestamp::from_nanosecond(nanos).unwrap_or(if seconds > 0.0 {
@@ -68,4 +70,19 @@ fn describe(path: String, error: &serde_json::Error, prefix: Option<&str>) -> St
         .unwrap_or(&message)
         .to_string();
     format!("{message} at {path}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A wildly large number of seconds, such as a hand-typed duration, must give
+    /// the end of the calendar and not overflow while adding.
+    #[test]
+    fn offset_by_clamps_to_the_ends_of_the_calendar() {
+        let now: Timestamp = "2026-08-29T08:00:00Z".parse().unwrap();
+        assert_eq!(offset_by(now, 1e30), Timestamp::MAX);
+        assert_eq!(offset_by(now, -1e30), Timestamp::MIN);
+        assert_eq!(offset_by(Timestamp::MAX, 1e30), Timestamp::MAX);
+    }
 }

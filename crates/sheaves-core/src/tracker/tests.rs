@@ -1025,9 +1025,7 @@ mod timers {
         mac.link.cut();
 
         mac.tracker.go_to_today().await;
-        mac.tracker
-            .start(&website_development(), Some("carried over"))
-            .await;
+        mac.tracker.start(&website_development(), None).await;
 
         let running = mac.tracker.state().running_entry().cloned().unwrap();
         // The earlier run isn't loaded offline, so for now the row holds only the
@@ -1446,6 +1444,54 @@ mod editing {
         let moved = fake.timesheet(id).unwrap();
         assert_eq!(moved.begin, at(-120.0));
         assert_eq!(CalendarDate::of(moved.begin, &zone()), today());
+    }
+
+    /// The run moves into today's row, so the hours typed are today's row's, not
+    /// the row it left: yesterday's other hour is not banked there.
+    #[tokio::test]
+    async fn a_total_typed_on_a_run_from_yesterday_counts_only_the_row_it_lands_in() {
+        let (fake, _) = server();
+        // An hour yesterday evening, and the timer started after it.
+        insert(&fake, &website_development(), -13.0 * 60.0, -12.0 * 60.0);
+        let id = insert_running(&fake, &website_development(), "", -11.0 * 60.0);
+        let mac = machine(&fake).await;
+        // Looking at yesterday, where the hour is on the same row.
+        mac.tracker.shift_day(-1).await;
+        let running = mac.tracker.state().running_entry().cloned().unwrap();
+        assert_eq!(running.spent_date, today().adding_days(-1));
+        assert_eq!(running.hours(at(0.0)), 12.0);
+
+        mac.tracker.update_hours(&running, 2.0).await;
+
+        assert_eq!(fake.timesheet(id).unwrap().begin, at(-120.0));
+        mac.tracker.go_to_today().await;
+        assert_eq!(mac.tracker.state().entries[0].hours(at(0.0)), 2.0);
+    }
+
+    /// Time already on today's row counts toward the total typed.
+    #[tokio::test]
+    async fn a_total_typed_on_a_run_from_yesterday_counts_what_today_already_has() {
+        let (fake, _) = server();
+        insert(&fake, &website_development(), -13.0 * 60.0, -12.0 * 60.0);
+        // An hour after midnight today, on the same project, task and note.
+        insert(&fake, &website_development(), -8.0 * 60.0, -7.0 * 60.0);
+        let id = insert_running(&fake, &website_development(), "", -11.0 * 60.0);
+        let mac = machine(&fake).await;
+        let running = mac.tracker.state().running_entry().cloned().unwrap();
+        assert_eq!(running.spent_date, today().adding_days(-1));
+
+        mac.tracker.update_hours(&running, 2.0).await;
+
+        assert_eq!(fake.timesheet(id).unwrap().begin, at(-60.0));
+        let today_row = mac
+            .tracker
+            .state()
+            .entries
+            .iter()
+            .find(|row| row.spent_date == today())
+            .cloned()
+            .unwrap();
+        assert_eq!(today_row.hours(at(0.0)), 2.0);
     }
 
     #[tokio::test]
@@ -2015,6 +2061,151 @@ mod abandoned_calls {
     }
 }
 
+/// The user moves on while a request is still on its way. What comes back was
+/// fetched for a day or an account they have left, and must not be shown.
+mod answers_that_arrive_late {
+    use super::*;
+
+    /// Starts a sync that parks on `fragment`, then moves to `day` the way a click
+    /// on the day arrows does, without letting the sync that move starts run, so
+    /// that what the parked sync applied is all there is to see. Returns the
+    /// machine with the parked sync finished.
+    async fn move_to_another_day_during_a_sync(mac: Machine, held: Arc<Held>) -> Machine {
+        held.hold();
+        let syncing = {
+            let tracker = mac.tracker.clone();
+            tokio::spawn(async move { tracker.sync().await })
+        };
+        while held.held() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let day = today().adding_days(-1);
+        let moving = {
+            let tracker = mac.tracker.clone();
+            tokio::spawn(async move { tracker.select_day(day).await })
+        };
+        while mac.tracker.state().day != day {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        // Its sync is queued behind the parked one; leave it out of the picture.
+        moving.abort();
+        let _ = moving.await;
+        held.release();
+        syncing.await.unwrap();
+        mac
+    }
+
+    #[tokio::test]
+    async fn a_day_list_fetched_for_the_day_left_is_dropped() {
+        let (fake, _) = server();
+        insert(&fake, &website_development(), -60.0, -30.0);
+        let held = Held::new(fake.clone(), "timesheets");
+        let mac = Machine::new(held.clone(), at(0.0));
+        mac.tracker.sync().await;
+        assert_eq!(mac.tracker.state().entries.len(), 1);
+
+        let mac = move_to_another_day_during_a_sync(mac, held).await;
+
+        assert_eq!(mac.tracker.state().day, today().adding_days(-1));
+        assert!(mac.tracker.inner.state.lock().unwrap().runs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn account_data_fetched_for_the_day_left_is_dropped() {
+        let (fake, _) = server();
+        let held = Held::new(fake.clone(), "customers");
+        let mac = Machine::new(held.clone(), at(0.0));
+
+        let mac = move_to_another_day_during_a_sync(mac, held).await;
+
+        assert!(mac.tracker.state().targets.is_empty());
+        assert_ne!(mac.tracker.state().connection, Connection::Online);
+    }
+
+    #[tokio::test]
+    async fn budgets_added_up_for_the_day_left_are_dropped() {
+        let (fake, _) = server();
+        let held = Held::new(fake.clone(), "project=");
+        let mac = Machine::new(held.clone(), at(0.0));
+
+        let mac = move_to_another_day_during_a_sync(mac, held).await;
+
+        assert!(mac.tracker.state().budgets.is_empty());
+    }
+
+    /// The account is asked for when none is known, and answers late.
+    #[tokio::test]
+    async fn an_account_fetched_for_the_day_left_is_dropped() {
+        let (fake, _) = server();
+        let held = Held::new(fake.clone(), "users/me");
+        let mac = Machine::new(held.clone(), at(0.0));
+
+        let mac = move_to_another_day_during_a_sync(mac, held).await;
+
+        assert!(mac.tracker.state().account.is_none());
+    }
+
+    /// Logging time on a day that isn't loaded reads that day first. If the user
+    /// connects to another account meanwhile, the entry they asked for was meant
+    /// for the account they left, and is not logged.
+    #[tokio::test]
+    async fn time_is_not_logged_into_an_account_connected_during_the_read() {
+        let (fake, _) = server();
+        let held = Held::new(fake.clone(), "timesheets");
+        let mac = Machine::new(held.clone(), at(0.0));
+        mac.tracker.sync().await;
+
+        held.hold();
+        let logging = {
+            let tracker = mac.tracker.clone();
+            tokio::spawn(async move {
+                tracker
+                    .log_time(&support_meetings(), today().adding_days(-3), 1.0, None)
+                    .await
+            })
+        };
+        while held.held() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        mac.tracker
+            .inner
+            .client
+            .set_credentials(Some(Credentials::new("https://other.test", "other")));
+        held.release();
+        logging.await.unwrap();
+
+        assert_eq!(mac.tracker.inner.queue.count(), 0);
+        assert!(fake.timesheets().is_empty());
+    }
+
+    /// A caller that gives up on `connect` while it checks the server's settings
+    /// has still connected: the tracker must be online and ticking, not stuck
+    /// `Connecting`.
+    #[tokio::test]
+    async fn an_abandoned_settings_check_leaves_a_working_session() {
+        let (fake, _) = server();
+        let held = Held::new(fake.clone(), "config/timesheet");
+        let mac = Machine::new(held.clone(), at(0.0));
+        mac.tracker.disconnect().await;
+
+        held.hold();
+        let connecting = {
+            let tracker = mac.tracker.clone();
+            tokio::spawn(async move { tracker.connect(fixture::credentials(), false).await })
+        };
+        while held.held() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        connecting.abort();
+        let _ = connecting.await;
+        held.release();
+
+        assert_eq!(mac.tracker.state().connection, Connection::Online);
+        assert!(mac.tracker.inner.ticker.lock().unwrap().is_some());
+        assert!(mac.credentials.read().unwrap().is_some());
+    }
+}
+
 mod refused_changes {
     use super::*;
 
@@ -2153,9 +2344,13 @@ mod one_record_of_the_connection {
 
         assert_eq!(store.read().unwrap().unwrap().user_id, Some(fake.user_id()));
         assert_eq!(writes(&fake, Method::Post, "timesheets").len(), 1);
-        let asked = gets(&fake, "users/me").len();
+        // Two reads in the launch: the bootstrap's, to learn the user, and the
+        // first sync's, which asks for the account itself because the cached one
+        // is older than the account data's lifetime says it may be. The next sync
+        // asks neither.
+        assert_eq!(gets(&fake, "users/me").len(), 2);
         tracker.sync().await;
-        assert_eq!(gets(&fake, "users/me").len(), asked);
+        assert_eq!(gets(&fake, "users/me").len(), 2);
     }
 }
 

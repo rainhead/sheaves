@@ -332,6 +332,20 @@ mod fixtures_decode {
         assert_eq!(targets[0].id(), "2:2");
     }
 
+    /// Kimai refuses a new entry under a hidden customer, so a visible project and
+    /// activity there must not be offered. The customer stays in the list that
+    /// names old entries.
+    #[test]
+    fn timer_targets_skip_projects_of_hidden_customers() {
+        let mut customers: Vec<Customer> = serde_json::from_str(CUSTOMERS).unwrap();
+        let projects: Vec<Project> = serde_json::from_str(PROJECTS).unwrap();
+        let activities: Vec<Activity> = serde_json::from_str(ACTIVITIES).unwrap();
+        assert!(!timer_targets(&customers, &projects, &activities).is_empty());
+        customers[0].visible = false;
+        assert!(timer_targets(&customers, &projects, &activities).is_empty());
+        assert_eq!(customers.len(), 1);
+    }
+
     #[test]
     fn timer_targets_skip_hidden_projects_and_activities() {
         let customers: Vec<Customer> = serde_json::from_str(CUSTOMERS).unwrap();
@@ -505,6 +519,37 @@ mod listing_timesheets {
     fn page(ids: std::ops::Range<i64>, total_pages: &str) -> Scripted {
         let body = serde_json::Value::Array(ids.map(entry).collect()).to_string();
         Scripted::ok(&body).with_header("x-total-pages", total_pages)
+    }
+
+    /// The user connects to another server while the first page is on its way.
+    /// Every page of one list must be asked of the server the list began on, with
+    /// its token.
+    #[tokio::test]
+    async fn every_page_uses_the_credentials_the_list_began_with() {
+        use crate::test_support::Held;
+        let transport = StubTransport::new(vec![page(0..1, "2"), page(1..2, "2")]);
+        let held = Held::new(transport.clone(), "page=1");
+        held.hold();
+        let client = Arc::new(KimaiClient::new(Some(credentials()), held.clone(), 0.0));
+        let reading = tokio::spawn({
+            let client = client.clone();
+            async move { client.timesheets(&TimesheetQuery::default()).await }
+        });
+        while held.held() == 0 {
+            tokio::task::yield_now().await;
+        }
+        client.set_credentials(Some(Credentials::new("https://other.example", "other")));
+        held.release();
+        assert_eq!(reading.await.unwrap().unwrap().len(), 2);
+
+        let second = transport.request(1);
+        assert_eq!(second.url.host_str(), Some("kimai.example"));
+        assert!(
+            second
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Authorization" && value == "Bearer sekrit")
+        );
     }
 
     #[tokio::test]

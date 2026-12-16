@@ -249,6 +249,10 @@ pub struct Activity {
 /// Everything a timer can run against, as the core's [`TimerTarget`]s. Kimai's
 /// activity is Sheaves' task, and Kimai's customer is Sheaves' client.
 ///
+/// A project under a hidden customer is left out even when the project and its
+/// activity are visible, because Kimai refuses a new entry there. The hidden
+/// records stay in the catalog, which names old entries.
+///
 /// Each visible project gets its own visible activities first, then, when it
 /// allows them, every visible global activity. Projects and activities keep the
 /// order Kimai listed them in.
@@ -259,10 +263,13 @@ pub fn timer_targets(
 ) -> Vec<TimerTarget> {
     let mut targets = Vec::new();
     for project in projects.iter().filter(|project| project.visible) {
-        let client = customers
+        let customer = customers
             .iter()
-            .find(|customer| customer.id == project.customer)
-            .map(|customer| Reference::new(customer.id, customer.name.clone()));
+            .find(|customer| customer.id == project.customer);
+        if customer.is_some_and(|customer| !customer.visible) {
+            continue;
+        }
+        let client = customer.map(|customer| Reference::new(customer.id, customer.name.clone()));
         let own = activities
             .iter()
             .filter(|activity| activity.visible && activity.project == Some(project.id));

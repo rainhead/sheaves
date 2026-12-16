@@ -281,12 +281,21 @@ impl KimaiClient {
         }
         base.push(("size", PAGE_SIZE.to_string()));
 
+        // One copy for every page: the user can connect to another server while the
+        // pages are coming in, and a list must not be stitched together from two
+        // accounts.
+        let credentials = self.complete_credentials()?;
         let mut collected = Vec::new();
         for page in 1..=MAX_PAGES {
             let mut params = base.clone();
             params.push(("page", page.to_string()));
             let response = self
-                .perform(self.request("timesheets", &params, Method::Get)?)
+                .perform(Self::request_as(
+                    &credentials,
+                    "timesheets",
+                    &params,
+                    Method::Get,
+                )?)
                 .await?;
             let items: Vec<Timesheet> = decode(&response.body, "timesheets")?;
             let count = items.len();
@@ -435,19 +444,33 @@ impl KimaiClient {
 
     /// A request for `path` under the server's `api/`, with the token and the query
     /// in the order given.
+    /// The installed credentials, if they are complete.
+    fn complete_credentials(&self) -> Result<Credentials, ServerError> {
+        self.credentials
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(Credentials::is_complete)
+            .ok_or(ServerError::NotConfigured)
+    }
+
     fn request(
         &self,
         path: &str,
         query: &[(&str, String)],
         method: Method,
     ) -> Result<Request, ServerError> {
-        let credentials = self
-            .credentials
-            .lock()
-            .unwrap()
-            .clone()
-            .filter(Credentials::is_complete)
-            .ok_or(ServerError::NotConfigured)?;
+        let credentials = self.complete_credentials()?;
+        Self::request_as(&credentials, path, query, method)
+    }
+
+    /// A request made with `credentials` rather than whatever is installed now.
+    fn request_as(
+        credentials: &Credentials,
+        path: &str,
+        query: &[(&str, String)],
+        method: Method,
+    ) -> Result<Request, ServerError> {
         let mut url = credentials
             .api_base()?
             .join(path)

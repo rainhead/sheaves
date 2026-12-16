@@ -618,7 +618,7 @@ impl MutationQueue {
             post_end = Some(whole_second(stopped).max(begin));
         }
         if post_end.is_none() {
-            for running in client.active_timesheets().await? {
+            for running in client.active_timesheets().await.map_err(kept_for_later)? {
                 if running.begin < begin {
                     let update = TimesheetUpdate {
                         end: Some(begin),

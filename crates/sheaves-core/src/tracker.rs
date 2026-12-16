@@ -493,6 +493,12 @@ struct Inner {
     power: Mutex<PowerProbe>,
     ticker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     revision: AtomicU64,
+    /// Counts the changes that make an answer still on its way the wrong one: a
+    /// connect, a disconnect, and a move to another day. A request that began
+    /// under an earlier count was made for an account or a day the user has
+    /// since left, so what it fetched is dropped, and the sync that the change
+    /// started fetches it again for the new one.
+    scope: AtomicU64,
     /// The Kimai user the stored login says the installed credentials belong to,
     /// or `None` when that is not known yet. The queue's owner and the cached
     /// account are checked against this, never the other way round.
@@ -565,6 +571,7 @@ impl TimeTracker {
                 power: Mutex::new(Arc::new(|| PowerState::PluggedIn)),
                 ticker: Mutex::new(None),
                 revision: AtomicU64::new(0),
+                scope: AtomicU64::new(0),
                 known_user: Mutex::new(None),
                 peers: Mutex::new(None),
             }),
@@ -679,6 +686,7 @@ impl TimeTracker {
         drop(inner.sync_gate.lock().await);
         change.previous_credentials = Some(inner.client.installed_credentials());
         inner.client.set_credentials(Some(credentials.clone()));
+        inner.scope.fetch_add(1, Ordering::SeqCst);
 
         let result = async {
             let user = inner.client.current_user().await?;
@@ -717,10 +725,15 @@ impl TimeTracker {
                     state.day = state.today(inner.clock.now());
                     state.account = Some(account);
                 });
+                inner.scope.fetch_add(1, Ordering::SeqCst);
                 inner.is_changing_credentials.store(false, Ordering::SeqCst);
-                self.check_server_settings().await;
-                self.sync().await;
+                // Ticking starts before the first sync, and the settings check
+                // comes last: the caller may drop this future during either, and
+                // a connected session must not be left `Connecting` with no
+                // ticker because it did.
                 self.start_ticking();
+                self.sync().await;
+                self.check_server_settings().await;
                 Ok(())
             }
             // `change` puts the old credentials and connection back as it drops.
@@ -764,6 +777,7 @@ impl TimeTracker {
         }
         self.inner.queue.remove_all();
         self.inner.client.set_credentials(None);
+        self.inner.scope.fetch_add(1, Ordering::SeqCst);
         self.inner.update(|state| {
             self.inner.forget_account_data(state);
             state.pending_count = 0;
@@ -883,7 +897,11 @@ impl TimeTracker {
 
     async fn refresh(&self) -> Result<(), ServerError> {
         let inner = &self.inner;
+        let scope = inner.scope.load(Ordering::SeqCst);
         let account = self.current_account().await?;
+        if inner.scope.load(Ordering::SeqCst) != scope {
+            return Ok(());
+        }
         if let Some(credentials) = inner.client.installed_credentials() {
             // A queue filled before the first sync ever succeeded, or an empty one
             // still naming whoever was connected before, belongs to whoever is
@@ -894,6 +912,9 @@ impl TimeTracker {
         }
         // The names of projects and activities first: a list gives only their ids.
         self.refresh_account_data_if_stale().await?;
+        if inner.scope.load(Ordering::SeqCst) != scope {
+            return Ok(());
+        }
         let (day, zone) = {
             let state = inner.state.lock().unwrap();
             (state.day, state.zone.clone())
@@ -926,7 +947,13 @@ impl TimeTracker {
             .unwrap_or_default();
         let now = inner.clock.now();
         let queue = &inner.queue;
-        inner.update(|state| {
+        let is_current = inner.update(|state| {
+            // The user went to another day, or another account, while the list
+            // was coming in. It is not theirs to see, and the sync their move
+            // started is fetching the right one.
+            if inner.scope.load(Ordering::SeqCst) != scope {
+                return false;
+            }
             // Runs changed while the list was being fetched, which the next sync
             // will send: the local copy stands, whether changed, added or deleted,
             // until the server has them. Read under the lock the actions change
@@ -961,7 +988,11 @@ impl TimeTracker {
             state.context = context;
             state.seen_elsewhere = seen_elsewhere;
             note_last_activity(state, state.today(now));
+            true
         });
+        if !is_current {
+            return Ok(());
+        }
         self.refresh_budgets_if_stale().await;
         let now = inner.clock.now();
         inner.update(|state| {
@@ -1009,18 +1040,27 @@ impl TimeTracker {
         {
             return Ok(account);
         }
+        let scope = inner.scope.load(Ordering::SeqCst);
         let user = inner.client.current_user().await?;
-        self.learn_user(user.id);
         let account = Account::of(&user, &server);
         let fallback = inner.clock.time_zone();
         let now = inner.clock.now();
-        inner.update(|state| {
+        let is_current = inner.update(|state| {
+            if inner.scope.load(Ordering::SeqCst) != scope {
+                return false;
+            }
             state.zone = account.zone(fallback);
             if !state.is_pinned_to_day {
                 state.day = state.today(now);
             }
             state.account = Some(account.clone());
+            true
         });
+        // Whose login this is was learned from the credentials that asked; after
+        // a change they are not the installed ones.
+        if is_current {
+            self.learn_user(user.id);
+        }
         Ok(account)
     }
 
@@ -1091,6 +1131,7 @@ impl TimeTracker {
         if !is_stale {
             return Ok(());
         }
+        let scope = inner.scope.load(Ordering::SeqCst);
         let today = CalendarDate::of(now, &zone);
         let history_query = day_query(today.adding_days(-HISTORY_WINDOW_DAYS), today);
         let (customers, projects, activities, history) = tokio::try_join!(
@@ -1125,6 +1166,10 @@ impl TimeTracker {
             frequent.len()
         );
         inner.update(|state| {
+            // For an account or a day the user has left since asking: dropped.
+            if inner.scope.load(Ordering::SeqCst) != scope {
+                return;
+            }
             state.catalog = catalog;
             state.targets = targets;
             state.frequent_targets = frequent;
@@ -1143,6 +1188,7 @@ impl TimeTracker {
     /// is why it neither returns an error nor touches the connection.
     async fn refresh_budgets_if_stale(&self) {
         let inner = &self.inner;
+        let scope = inner.scope.load(Ordering::SeqCst);
         let now = inner.clock.now();
         let (availability, budgeted, zone, customers) = {
             let state = inner.state.lock().unwrap();
@@ -1198,6 +1244,9 @@ impl TimeTracker {
                         "budgets: this token may not read them; the budget display stays off"
                     );
                     inner.update(|state| {
+                        if inner.scope.load(Ordering::SeqCst) != scope {
+                            return;
+                        }
                         state.budgets.clear();
                         state.budget_availability = BudgetAvailability::Refused;
                     });
@@ -1214,6 +1263,9 @@ impl TimeTracker {
         log::info!("budgets: {} projects have one to show", budgets.len());
         let as_of = inner.clock.now();
         inner.update(|state| {
+            if inner.scope.load(Ordering::SeqCst) != scope {
+                return;
+            }
             state.budget_availability = if budgets.is_empty() {
                 BudgetAvailability::None { as_of }
             } else {
@@ -1234,6 +1286,9 @@ impl TimeTracker {
                 return false;
             }
             state.day = new_day;
+            // Under the state lock, so a refresh that began on the old day finds
+            // this before it applies what it fetched.
+            self.inner.scope.fetch_add(1, Ordering::SeqCst);
             // As at midnight: a running timer stays until a refresh replaces it.
             state.runs.retain(Run::is_running);
             state.context.clear();
@@ -1562,7 +1617,17 @@ impl TimeTracker {
             } else {
                 // A day the tracker hasn't loaded is read first. Offline, the entry
                 // starts at nine and may overlap; it was logged, so it isn't marked.
-                match inner.client.timesheets(&day_query(day, day)).await {
+                let asked_as = inner.client.installed_credentials();
+                let read = inner.client.timesheets(&day_query(day, day)).await;
+                // The user connected to another account, or left this one, while
+                // the day was being read. What they asked to log was meant for
+                // the account they left; logging it into the new one would put
+                // time on the wrong server, so it is not logged. Read again, it
+                // would only place the entry among a stranger's.
+                if inner.client.installed_credentials() != asked_as {
+                    return;
+                }
+                match read {
                     Ok(timesheets) => timesheets
                         .iter()
                         .filter(|timesheet| CalendarDate::of(timesheet.begin, &zone) == day)
@@ -1653,11 +1718,37 @@ impl TimeTracker {
             .filter(|run| run.id != latest.id)
             .map(|run| run.seconds(now))
             .sum();
-        let wanted = (hours * 3600.0 - older).max(0.0).round();
+        let mut older = older;
+        let mut wanted = (hours * 3600.0 - older).max(0.0).round();
+        // The row the run will be in. A running run that began on an earlier day
+        // can be moved by this very change into a later one, where it adds to
+        // that day's row, not to the row it left: its banked time is that day's
+        // other runs of the same row.
+        let mut row_day = row.spent_date;
+        if latest.is_running() {
+            let landing = CalendarDate::of(
+                offset_by(now, -wanted).max(row_day.start_of_day(&zone)),
+                &zone,
+            );
+            if landing != row_day {
+                let state = inner.state.lock().unwrap();
+                older = state
+                    .runs
+                    .iter()
+                    .chain(&state.context)
+                    .filter(|run| {
+                        run.id != latest.id && run.same_row_as(&latest) && run.day(&zone) == landing
+                    })
+                    .map(|run| run.seconds(now))
+                    .sum();
+                wanted = (hours * 3600.0 - older).max(0.0).round();
+                row_day = landing;
+            }
+        }
         let mut mutations = Vec::new();
         let mut logged = None;
         if latest.is_running() {
-            let midnight = row.spent_date.start_of_day(&zone);
+            let midnight = row_day.start_of_day(&zone);
             let from_now = offset_by(now, -wanted);
             let begin = from_now.max(midnight);
             mutations.push(Mutation::Update {
@@ -2044,6 +2135,7 @@ impl Drop for CredentialChange<'_> {
             // could drain under the token just refused.
             if let Some(previous) = self.previous_credentials.take() {
                 self.inner.client.set_credentials(previous);
+                self.inner.scope.fetch_add(1, Ordering::SeqCst);
             }
             let previous_connection = self.previous_connection.clone();
             self.inner
