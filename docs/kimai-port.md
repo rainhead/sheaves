@@ -993,7 +993,7 @@ pass against the fake and against the test Kimai:
 ```sh
 SHEAVES_CONTRACT_SERVER=http://127.0.0.1:8020 \
 SHEAVES_CONTRACT_TOKEN_FILE=<a file holding a test user's API token> \
-  run-tests cargo test -p sheaves-core --test contract
+  cargo test -p sheaves-core --test contract
 ```
 
 They make their entries on a random day in 2001, delete them afterwards, and
@@ -1043,6 +1043,55 @@ seeing the overlap. The core computes both flags now; neither app shows them yet
 "Connecting to Harvest" section and the parts of "How it works" that explain
 Harvest's behaviour. Update `CLAUDE.md`. Release 0.3.0 with the Mac zip and the
 `.deb`.
+
+#### What phase 5 did, on 2026-12-16
+
+The release itself is left for after the review, so this covers everything in
+the phase but that.
+
+**Three decisions Peter made on 2026-12-16.**
+
+- *An offline stop that is earlier than a later stop from the other machine
+  loses to it, as designed.* When the Mac stops a timer offline at 10:00 and
+  Peter stops the same entry on Hostess at 11:00, the entry keeps 11:00 and the
+  Mac's stop is dropped. The queue decides again from what the server holds, by
+  the rules phase 3 chose, and it does not put the end back to 10:00. This is
+  the cost of the conditional stop in phase 4b, and he accepts it.
+- *An overlap, or a run past midnight, is shown as a warning on the row and
+  fixed through "Fix in Kimai…".* The menu item opens the edit form of the run
+  to fix in Kimai's web pages. The apps do not edit runs, by shortening or
+  deleting them, for now: the plan above asked for it, and this replaces that.
+  Peter will watch whether overlaps become a problem, and if they do the apps
+  can grow the editing later.
+- *What the phase did* is the next paragraph.
+
+**What was done.** Neither app says "Harvest" any more, in what a person reads,
+in the core's messages, in the GNOME desktop and autostart entries, in the
+`.deb` description and in the Mac's signing note. Where a locked entry's
+tooltip said "Approved or invoiced", it now says "Invoiced — Kimai won’t accept
+changes", because Kimai has no approvals. The note about changes an earlier
+version of Sheaves never sent no longer names a server, since those changes were
+meant for Harvest.
+
+The core now says which run of a row to fix, and where. `TrackedEntry.run_to_fix`
+is the first of the row's runs, in the order they began, that overlaps another
+timer run or ran longer than 24 hours, and `TrackedEntry.fix_address(server)`
+is that run's edit form: the address the user signed in with, then
+`/en/timesheet/{id}/edit`. It is `None` when the run has no Kimai id because it
+hasn't been sent. `TrackedEntry.warning()` words the problem for both apps
+("Overlaps another timer", "Ran longer than a day", or both). The apps show a
+warning mark on the row with that wording as its tooltip. On the Mac the row's
+context menu has "Fix in Kimai…", which opens the address in the browser and is
+disabled, with "Not yet sent to Kimai" as its help, when there is no address.
+On GNOME the mark is a button: it opens the address, and is greyed out with the
+same explanation when there is none. The warning says "longer than a day", not
+"past midnight", because that is what the core measures: a run that crosses
+midnight within a day isn't marked.
+
+The README, `docs/presence.md` and `CLAUDE.md` now describe Kimai. The
+`CalendarDate` rule in `CLAUDE.md` is no longer about a date Harvest sends
+without a time zone: Kimai sends instants, and a day is the day an entry begins
+in the user's zone.
 
 ### Phase 6: switch over (Hostess and the Mac)
 

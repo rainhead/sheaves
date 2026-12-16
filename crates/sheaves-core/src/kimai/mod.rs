@@ -1,8 +1,8 @@
-//! A typed client for Kimai 2.75's JSON API, the time-tracking server Sheaves is
-//! moving to from Harvest. `docs/kimai-port.md` says how Sheaves uses it.
+//! A typed client for Kimai 2.75's JSON API, the time-tracking server Sheaves
+//! replaced Harvest with. `docs/kimai-port.md` says how Sheaves uses it.
 //!
-//! The client shares its transport seam with the Harvest client
-//! ([`crate::client::Transport`]), so tests answer requests without a server.
+//! The client sends its requests through [`crate::transport::Transport`], so tests
+//! answer requests without a server.
 
 mod client;
 mod models;

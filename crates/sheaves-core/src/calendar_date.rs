@@ -1,4 +1,4 @@
-//! Days as Harvest records them: a date with no time zone.
+//! Days as people count them: a date with no time zone.
 
 use std::fmt;
 use std::str::FromStr;
@@ -8,11 +8,11 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// A calendar day with no time zone, as Harvest's `spent_date` fields represent it.
+/// A calendar day with no time zone, as a day view groups entries.
 ///
-/// Harvest returns `"2026-08-29"` with no zone. Turning that into an instant means
-/// every entry is one day off for somebody, so days stay days here and only become
-/// instants at the edges, against an explicit time zone.
+/// Kimai stores each entry as an instant, so the day an entry falls on depends on
+/// the time zone. Days stay days here and only become instants at the edges,
+/// against an explicit time zone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, uniffi::Record)]
 pub struct CalendarDate {
     pub year: i16,
@@ -77,7 +77,7 @@ impl CalendarDate {
     }
 }
 
-/// The wire format Harvest parses, deliberately not locale-aware: ASCII digits and
+/// ISO 8601 text, deliberately not locale-aware: ASCII digits and
 /// hyphens whatever the reader's region says. Anything shown to a person goes
 /// through the shell's own date formatting instead.
 impl fmt::Display for CalendarDate {
@@ -120,7 +120,7 @@ impl<'de> Deserialize<'de> for CalendarDate {
     }
 }
 
-/// The account's `week_start_day`. Harvest only ever returns these three.
+/// The account's `week_start_day`. Sheaves offers these three.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
 pub enum Weekday {
     Saturday,

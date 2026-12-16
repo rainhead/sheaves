@@ -189,7 +189,7 @@ final class PresenceMonitor {
     /// microphone counts as presence and is dated to the previous poll, the idle
     /// clock is read as how long *since* the last input, and an absence another
     /// machine saw the user through is no absence. Reading what they saw is one
-    /// request to Harvest, made only when there is an absence to ask about.
+    /// request to Kimai, made only when there is an absence to ask about.
     func poll(now: Date = Date()) async {
         let reading = PresenceReading(
             secondsSinceInput: sensor.secondsSinceInput,

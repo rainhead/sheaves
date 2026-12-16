@@ -1888,6 +1888,7 @@ mod probe_cadence {
             runs: vec![EntryId::Server(1)],
             overlaps: false,
             ran_over_a_day: false,
+            run_to_fix: None,
         }
     }
 

@@ -322,7 +322,7 @@ fn logged_hours(text: &str) -> Option<f64> {
     parse_hours(text, format::decimal_separator()).filter(|hours| *hours > 0.0)
 }
 
-/// Asks before deleting: Harvest has no undo.
+/// Asks before deleting: Kimai has no undo.
 pub fn confirm_delete(
     parent: &impl IsA<gtk::Widget>,
     entry: &TrackedEntry,
@@ -333,7 +333,7 @@ pub fn confirm_delete(
     let ask = adw::AlertDialog::new(
         Some("Delete this time entry?"),
         Some(&format!(
-            "{} on {} will be removed from Harvest. This cannot be undone.",
+            "{} on {} will be removed from Kimai. This cannot be undone.",
             format::hours(entry.hours(now), hours_format),
             entry.task.name
         )),
@@ -346,7 +346,7 @@ pub fn confirm_delete(
 }
 
 /// Play on an entry from a day that is over usually means "do that work now",
-/// not "add to that day", so it asks, as the Mac and Harvest's own app do. Neither
+/// not "add to that day", so it asks, as the Mac does. Neither
 /// choice is a cancel: one times the same project and task today, in today's
 /// entry for it if there is one; the other reopens the old day.
 pub fn confirm_resume(
@@ -399,6 +399,7 @@ mod tests {
             runs: vec![EntryId::Server(1)],
             overlaps: false,
             ran_over_a_day: false,
+            run_to_fix: None,
         }
     }
 

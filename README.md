@@ -2,16 +2,16 @@
 
 [![Build](https://github.com/rainhead/sheaves/actions/workflows/build.yml/badge.svg)](https://github.com/rainhead/sheaves/actions/workflows/build.yml)
 
-A [Harvest](https://www.getharvest.com) time-tracking client for the Mac's menu
-bar and GNOME's top bar, two native apps on one Rust core.
+A time-tracking client for the Mac's menu bar and GNOME's top bar, two native apps
+on one Rust core. It keeps its time in a [Kimai](https://www.kimai.org/) server.
 
 It notices when a timer has been running with nobody at the machine and offers to
 trim the time — and it knows that being on a call is not being away, so it stays
-quiet through Zoom and Meet. Your machines compare notes through Harvest, so work
+quiet through Zoom and Meet. Your machines compare notes through Kimai, so work
 at one is not taken for an absence at the other. The clock you are on is always
 visible in the menu bar or the top bar, a key starts a timer from anywhere, and
 nothing blocks on the network: Sheaves shows local state immediately and
-reconciles with Harvest afterwards.
+reconciles with Kimai afterwards.
 
 <img src="docs/images/menu-bar-live.png" width="396"
   alt="The Sheaves menu bar item — a stop button beside “Online Store - Ph… 1:30” — with
@@ -58,7 +58,7 @@ xattr -dr com.apple.quarantine /Applications/Sheaves.app
 ```
 
 An ad-hoc signature also changes with every build, so macOS treats each release as a
-different app and asks again for Keychain access to your Harvest token. Both costs go
+different app and asks again for Keychain access to your Kimai token. Both costs go
 away with a Developer ID certificate and notarisation, which is a paid membership and
 therefore waiting on the paragraph above.
 
@@ -136,13 +136,24 @@ reports. It then builds the GNOME app's `.deb` with
 tag, and adds it to the same release. Every change builds the `.deb` too, kept as
 an artifact of its CI run.
 
-## Connecting to Harvest
+## Connecting to Kimai
 
-Create a personal access token at
-[id.getharvest.com/developers](https://id.getharvest.com/developers) and paste it,
-with the account ID shown beside it, into Sheaves' settings. The token is kept in
-the Keychain on the Mac and in the keyring on GNOME, and sent only to
-`api.harvestapp.com`.
+Sheaves needs a Kimai server, and an API token for a user on it. Open Sheaves'
+settings and enter the server's address, such as `https://kimai.example.com`, and
+the token. Create the token in Kimai, under your profile's API section. The token
+is kept in the Keychain on the Mac and in the keyring on GNOME, and is sent only
+to the server you named.
+
+The server needs the Sheaves plugin,
+[`deploy/kimai/plugins/SheavesBundle`](deploy/kimai/plugins/SheavesBundle), which is
+PHP. It adds the one request that lets Sheaves send each change exactly once, and
+the hidden fields in which the apps keep their notes on a time entry. Both apps
+say so when the server has no plugin, and Sheaves keeps your changes until it
+has. Sheaves also writes a warning to its log when the server's settings would
+make it add or lose time, such as rounding each entry to the minute.
+[`deploy/kimai/README.md`](deploy/kimai/README.md) explains how to run a server
+with the plugin and the settings Sheaves expects, and
+[`docs/kimai-port.md`](docs/kimai-port.md) explains why Sheaves moved to Kimai.
 
 On the Mac, the switch to open Sheaves at login registers the bundle where it sits
 right now — move the app and the switch has to go off and on again to point at the
@@ -151,27 +162,37 @@ at the binary that is running.
 
 ## How it works
 
-Three ideas carry most of the design.
+A few ideas carry most of the design.
 
-**A day is not a moment.** Harvest's `spent_date` is a date with no time zone, and
-round-tripping it through `Date` puts entries on the wrong day for anyone east or
-west of wherever the conversion happened. [`CalendarDate`](crates/sheaves-core/src/calendar_date.rs)
-keeps days as days and only becomes a `Date` against an explicit calendar.
+**A day is not a moment.** Kimai records each run of a timer as a start and an end,
+both instants, and the day an entry belongs to is the day it began in the user's
+time zone. Turning an instant into a day, or a day into an instant, in the wrong
+zone puts entries on the wrong day for anyone east or west of wherever the
+conversion happened. [`CalendarDate`](crates/sheaves-core/src/calendar_date.rs)
+keeps days as days and only becomes an instant against an explicit time zone.
 
-**Time is recorded, not re-measured.** Harvest's `/stop` banks time up to the moment
-the request *arrives*, and a create starts its timer on arrival too — so replaying
-bare commands after a spell offline destroys or invents hours in equal measure. Every
-[`Mutation`](crates/sheaves-core/src/queue.rs) that
-affects elapsed time carries the time the user acted and sends explicit hours, so an
-entry is honest however late the request lands.
+**Time is recorded, not re-measured.** A start or stop that waits in the queue
+after a spell offline must not take the moment it finally arrives. Every
+[`Mutation`](crates/sheaves-core/src/queue.rs) that affects elapsed time carries
+the time the user acted, and Sheaves sends that time as an instant, so an entry is
+honest however late the request lands.
+
+**Each change is applied once.** A reply lost on the way back leaves the sender
+unable to tell whether its change landed, and sending it again could duplicate
+an entry. The Sheaves plugin's endpoint,
+[`POST /api/sheaves/changes`](deploy/kimai/plugins/SheavesBundle), takes each
+change with an id the queue made up for it and remembers which ids it has
+applied, so a retry is recognised and answered without being applied again. A
+stop is conditional on the end Sheaves last read, so one that sat offline cannot
+set back a stop made on another machine.
 
 **Local state is the truth until a sync succeeds.** Every action — start, stop,
 resume, edit — changes [`TimeTracker`](crates/sheaves-core/src/tracker.rs)
-first and reaches Harvest second, through a persisted
+first and reaches Kimai second, through a persisted
 [`MutationQueue`](crates/sheaves-core/src/queue.rs).
 The queue drains in order and stops at the first failure a retry could fix, so a
-dropped connection costs nothing; a change Harvest refuses outright is dropped rather
-than left to wedge everything behind it. An entry started offline has no Harvest id
+dropped connection costs nothing; a change Kimai refuses outright is dropped rather
+than left to wedge everything behind it. An entry started offline has no Kimai id
 yet, which is why [`TrackedEntry`](crates/sheaves-core/src/tracked_entry.rs)
 identity is either a server id or a local one, swapped when the create lands. The
 queue remembers which account and user filled it: a renewed token for the same person
@@ -179,7 +200,7 @@ sends what was waiting, and anyone else is asked before it is discarded, never s
 
 **Syncing is event-driven, plus a probe for everyone else's edits.** Every action
 syncs on the spot, and opening the panel does too — so a background probe exists
-only to catch changes made outside this app, like the web timesheet or a phone. Its
+only to catch changes made outside this app, like Kimai's web pages or a phone. Its
 cadence follows what the request costs: outside edits land within a minute while
 you are working on mains power, an idle machine checks occasionally, a battery
 slows both, and Low Power Mode stops the probe entirely. The cadence is
@@ -200,7 +221,7 @@ the only thing saying it: the three states already have three different symbols.
 
 **Being on a call is not being away.** Idle detection that watches only the
 keyboard and mouse interrupts every meeting to ask whether you are still there, and
-Harvest's own app does exactly that. Sheaves counts the microphone being in use as
+Harvest's own app, which Sheaves replaced, did exactly that. Sheaves counts the microphone being in use as
 presence — while you are muted too, which is the case that decides whether any of
 this is worth having — so a call is time at work like any other. It asks whether a
 device is running, never what it is carrying, so it needs no microphone entitlement
@@ -213,11 +234,11 @@ limits.
 **Two machines agree about when you were away.** Start a timer on the Mac, work at
 another machine for two hours, come back, and the Mac alone would offer to trim two
 hours of real work. So each instance keeps a day's log of when it saw you, writes
-the part since the timer started onto the running entry in Harvest, and before
-asking about an absence reads what the other machines wrote there. Nothing needs
-setting up: every machine signed in to the same Harvest account takes part. A
-question answered on one machine goes away on the other when that one next looks
-at Harvest: within a minute plugged in, five on battery, and at its next sync in
+the part since the timer started into the running entry's `sheaves_presence` field
+in Kimai, and before asking about an absence reads what the other machines wrote
+there. Nothing needs setting up: every machine signed in to the same Kimai user
+takes part. A question answered on one machine goes away on the other when that
+one next looks at Kimai: within a minute plugged in, five on battery, and at its next sync in
 Low Power Mode, which stops the regular checks. A stop reads the entry back before
 sending its hours, so a trim made on the other machine is not overwritten. What is
 written, and why on the entry, is in [How Sheaves decides you are
@@ -228,22 +249,27 @@ here](docs/presence.md#other-machines).
   buttons to trim and keep timing, trim and stop, log the time away against another
   project, or keep it">
 
-**Suggestions are ranked by what you actually do.** Harvest returns every task on
-every assigned project, alphabetically, burying the two or three things you do daily.
+**Suggestions are ranked by what you actually do.** A server offers every task on
+every project, alphabetically, burying the two or three things you do daily.
 Sheaves ranks them by 90 days of your own entries, weighted so the score halves every
 three weeks: frequency alone pins a finished project to the top for weeks, recency
 alone lets one stray entry outrank a habit.
 
-**A budget appears only if there is one.** Harvest's project budget report answers
-`budget_by: none` for a project that budgets nothing, and empty figures for a
-monetary budget, which only administrators and managers holding the billable-rates
-permission may read. On some accounts there is nothing to draw, and there is no
-lesser version to fall back on — so
-[`BudgetBar`](Apps/Mac/Sources/BudgetBar.swift) is absent rather than present and
-empty, and a refusal is taken as a settled answer rather than retried. It is also
-the one thing here on Harvest's Reports API, whose allowance is 100 requests per 15
-*minutes* rather than per 15 seconds, so budgets refresh on a slow clock of their
-own instead of riding every start and stop.
+**A budget appears only if there is one.** A Kimai project may have a time budget, a
+money budget, both or neither. Sheaves counts every entry against a time budget, a
+running one up to now, and counts what the billable entries earn against a money
+budget; a project with both shows its time budget. A project with neither has
+nothing to draw, so [`BudgetBar`](Apps/Mac/Sources/BudgetBar.swift) is absent rather
+than present and empty.
+
+**A row that looks wrong says so.** Kimai keeps each run of a timer as its own entry,
+and the day view adds a day's runs on one project, task and note into one row.
+Two machines that recorded the same time while one was offline leave runs that
+overlap, and a timer left running leaves a run longer than a day. Sheaves does not
+hide either: the row carries a warning mark, and "Fix in Kimai…" opens the edit form
+of the run at fault in Kimai's web pages, where it can be shortened or deleted.
+The core decides which run
+([`TrackedEntry`](crates/sheaves-core/src/tracked_entry.rs)); the apps only show it.
 
 **The UI never waits to draw.** A JSON
 [snapshot](crates/sheaves-core/src/snapshot.rs)
@@ -264,12 +290,13 @@ Sheaves is running.
 
 | Path | What lives there |
 | --- | --- |
-| [`crates/sheaves-core`](crates/sheaves-core) | Everything but the views: the API client, models, the queue, the tracker, presence, and how it is shared between machines. Rust, so both apps share it. |
+| [`crates/sheaves-core`](crates/sheaves-core) | Everything but the views: the Kimai client, models, the queue, the tracker, presence, and how it is shared between machines. Rust, so both apps share it. |
 | [`Packages/SheavesCore`](Packages/SheavesCore) | The core as Swift sees it: the [UniFFI](https://mozilla.github.io/uniffi-rs/) bindings, an `@Observable` wrapper, the Keychain, and formatting. |
 | [`Apps/Mac`](Apps/Mac) | The menu bar app: popover, quick-entry panel, settings. |
 | [`crates/sheaves-gnome`](crates/sheaves-gnome) | The GNOME app: the running timer in the top bar, the day in a libadwaita window, quick entry. |
 | [`icons`](icons) | Sheaves' glyph and app icon, as SVG, for both apps. |
 | [`project.yml`](project.yml) | The Mac app's targets and build settings; the `.xcodeproj` is generated from it. |
+| [`deploy/kimai`](deploy/kimai) | The Kimai server Sheaves uses, and the Sheaves plugin for it, in PHP. |
 | [`Scripts`](Scripts) | Jobs that need more than a line: the Rust core for the Mac, the release package, the documentation images. |
 | [`docs`](docs) | Notes too long for here, and the images this file uses. |
 
@@ -284,7 +311,7 @@ On the Mac:
 | ↑ ↓ | Move through the day's entries and the projects, as one list |
 | ⏎ | Stop or resume the selected entry, or start the selected project |
 | ⌫ | Delete the selected entry, after asking |
-| Right-click an entry | Edit its notes or time, move it, or delete it |
+| Right-click an entry | Edit its notes or time, move it, delete it, or open it in Kimai to fix an overlap |
 | ⌘← ⌘→ | Previous / next day |
 
 On GNOME:

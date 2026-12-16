@@ -80,7 +80,7 @@ enum DocumentationImages {
     }
 
     /// The tracker's state comes only from syncing, so the images sync it against
-    /// the core's demo account rather than Harvest.
+    /// the core's demo account rather than Kimai.
     private static func makeTracker() async -> TimeTracker {
         let tracker = TimeTracker.demo()
         await tracker.sync()

@@ -59,7 +59,7 @@ fn entry(program: &Path) -> String {
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Sheaves\n\
-         Comment=Harvest timer in the top bar\n\
+         Comment=Kimai timer in the top bar\n\
          Exec={} --background\n\
          X-GNOME-Autostart-enabled=true\n\
          NoDisplay=true\n",

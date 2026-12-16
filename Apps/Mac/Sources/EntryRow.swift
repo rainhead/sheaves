@@ -68,6 +68,12 @@ struct EntryRow: View {
                 .disabled(entry.isLocked)
             Button("Delete…", role: .destructive, action: requestDelete)
                 .disabled(entry.isLocked)
+            if entry.warning != nil {
+                Divider()
+                Button("Fix in Kimai…", action: fixInKimai)
+                    .disabled(fixAddress == nil)
+                    .help(fixAddress == nil ? "Not yet sent to Kimai" : "Open this entry in Kimai")
+            }
         }
         // Without this the row reads as disconnected fragments: task, project,
         // notes, two status icons and a duration, with the icons explained only by
@@ -82,6 +88,12 @@ struct EntryRow: View {
             beginEditingNotes()
         }
         .accessibilityAction(named: "Delete", requestDelete)
+        // Offered only where it would open something, as the menu item is.
+        .accessibilityActions {
+            if fixAddress != nil {
+                Button("Fix in Kimai", action: fixInKimai)
+            }
+        }
         .confirmationDialog(
             "Delete this time entry?",
             isPresented: $isConfirmingDelete,
@@ -92,10 +104,10 @@ struct EntryRow: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("\(entry.hours(asOf: tracker.now).formattedHours(format)) on \(entry.task.name) will be removed from Harvest. This cannot be undone.")
+            Text("\(entry.hours(asOf: tracker.now).formattedHours(format)) on \(entry.task.name) will be removed from Kimai. This cannot be undone.")
         }
         // Play on a past entry usually means "do that work now", not "backfill an
-        // old day" — so it asks, the way Harvest's own app does. Both choices are
+        // old day" — so it asks, the way Kimai's own pages do. Both choices are
         // spelled out because neither is a cancel: one starts a fresh timer today
         // with the same project, task and notes; the other genuinely reopens the
         // old day.
@@ -124,6 +136,18 @@ struct EntryRow: View {
         }
     }
 
+    /// Where Kimai's web pages edit the run to fix, or `nil` when the row needs no
+    /// fix or the run has not reached Kimai yet. The core decides both.
+    private var fixAddress: URL? {
+        guard let server = tracker.account?.server else { return nil }
+        return entry.fixInKimaiURL(server: server)
+    }
+
+    private func fixInKimai() {
+        guard let fixAddress else { return }
+        NSWorkspace.shared.open(fixAddress)
+    }
+
     private var entryDayLabel: String {
         entry.spentDate.startOfDay().formatted(.dateTime.weekday(.wide).month(.abbreviated).day())
     }
@@ -141,7 +165,7 @@ struct EntryRow: View {
         }
     }
 
-    /// Asks rather than deletes, on every path. Harvest has no undo for this.
+    /// Asks rather than deletes, on every path. Kimai has no undo for this.
     private func requestDelete() {
         guard !entry.isLocked else { return }
         isConfirmingDelete = true
@@ -171,7 +195,8 @@ struct EntryRow: View {
         parts.append(spokenDuration)
         if entry.isRunning { parts.append("timer running") }
         if entry.isPending { parts.append("waiting to sync") }
-        if entry.isLocked { parts.append("locked, approved or invoiced") }
+        if entry.isLocked { parts.append("locked, invoiced") }
+        if let warning = entry.warning { parts.append(warning.lowercased()) }
         return parts.joined(separator: ", ")
     }
 
@@ -233,17 +258,23 @@ struct EntryRow: View {
     private var duration: some View {
         HStack(spacing: 4) {
             if entry.isPending {
-                // A local change Harvest has not acknowledged yet.
+                // A local change Kimai has not acknowledged yet.
                 Image(systemName: "arrow.trianglehead.2.clockwise.rotate.90")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .help("Waiting to sync")
             }
+            if let warning = entry.warning {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .help(fixAddress == nil ? "\(warning). Not yet sent to Kimai" : "\(warning). Use “Fix in Kimai…” in the row’s menu.")
+            }
             if entry.isLocked {
                 Image(systemName: "lock.fill")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                    .help("Approved or invoiced — Harvest won’t accept changes")
+                    .help("Invoiced — Kimai won’t accept changes")
             }
             if isEditingHours {
                 TextField("0:00", text: $draftHours)

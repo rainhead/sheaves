@@ -31,7 +31,7 @@ fn entry(program: &Path) -> String {
         "[Desktop Entry]\n\
          Type=Application\n\
          Name=Sheaves\n\
-         Comment=Track time in Harvest from the top bar\n\
+         Comment=Track time in Kimai from the top bar\n\
          Exec={}\n\
          Icon={APP_ID}\n\
          Categories=Office;ProjectManagement;\n\

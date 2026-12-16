@@ -209,7 +209,7 @@ mod tests {
         }
 
         /// Retyping a stopped entry's own total in another notation is a change to
-        /// the text and no change at all to Harvest.
+        /// the text and no change at all to Kimai.
         #[test]
         fn retyped_stopped() {
             assert_eq!(commit("1.5", "1:30", 1.5, false), None);

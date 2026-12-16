@@ -313,7 +313,7 @@ impl Shell {
         self.window.render(&snapshot);
         self.quick.render(&snapshot);
         // Takes the question down once it no longer applies: another machine
-        // trimmed the timer, which this one sees at its next look at Harvest, or
+        // trimmed the timer, which this one sees at its next look at Kimai, or
         // it was stopped somewhere. Asking anyway would trim the same absence
         // twice.
         let withdrawn = match &*self.prompt.borrow() {
@@ -526,6 +526,17 @@ impl Shell {
                         glib::spawn_future_local(async move { tracker.delete(entry).await });
                     },
                 );
+            }
+            Action::FixInKimai(entry) => {
+                let latest = self.latest.borrow();
+                let address = latest
+                    .state
+                    .account
+                    .as_ref()
+                    .and_then(|account| entry.fix_address(&account.server));
+                if let Some(address) = address {
+                    window::open_address(&self.window.window, &address);
+                }
             }
             Action::ShiftDay(days) => {
                 glib::spawn_future_local(async move { tracker.shift_day(days).await });

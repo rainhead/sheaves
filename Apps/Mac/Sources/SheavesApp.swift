@@ -159,7 +159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// AppKit routes ⌘X/⌘C/⌘V/⌘A/⌘Z to text fields as *menu key equivalents* —
     /// NSTextField does not implement them itself. A SwiftUI `App` builds this menu
     /// for you; a hand-rolled AppKit entry point does not, and without it pasting a
-    /// Harvest token into Settings silently does nothing, which is the very first
+    /// Kimai token into Settings silently does nothing, which is the very first
     /// thing anyone has to do.
     private func installMainMenu() {
         let mainMenu = NSMenu()

@@ -32,8 +32,8 @@ name = "sheaves"
 maintainer = "Peter Abrahamsen"
 copyright = "Peter Abrahamsen"
 extended-description = """\
-The running Harvest timer in GNOME's top bar, and the day's entries in a window.
-Needs a Harvest personal access token."""
+The running Kimai timer in GNOME's top bar, and the day's entries in a window.
+Needs the address of a Kimai server and an API token."""
 section = "utils"
 priority = "optional"
 # Worked out from the binary's libraries (GTK 4, libadwaita) by dpkg-shlibdeps.

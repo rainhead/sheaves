@@ -26,7 +26,7 @@ pub struct CachedSnapshot {
     /// Most recently used target ids, newest first. Drives the picker's default
     /// order.
     pub recent_target_ids: Vec<String>,
-    /// Target ids ranked by the user's own Harvest history, best first.
+    /// Target ids ranked by the user's own Kimai history, best first.
     pub frequent_target_ids: Vec<String>,
     /// Only the projects with a budget worth drawing, so an account with none caches
     /// an empty list rather than a row per project.

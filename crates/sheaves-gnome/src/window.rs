@@ -30,6 +30,9 @@ pub enum Action {
     LogTime,
     /// Ask to delete an entry, after the same confirmation as the editor's Delete.
     Delete(TrackedEntry),
+    /// Open the entry's edit form in Kimai's web pages, to fix an overlap or a run
+    /// longer than a day.
+    FixInKimai(TrackedEntry),
     ShiftDay(i32),
     Today,
     Sync,
@@ -62,7 +65,7 @@ pub struct Window {
 }
 
 /// The entry that ⌫ or Delete asks to delete when the row at `index` has the
-/// keyboard. A locked entry can't be deleted, in Harvest or here, as on the Mac.
+/// keyboard. A locked entry can't be deleted, in Kimai or here, as on the Mac.
 /// Whether a shortcut modifier is held. Caps Lock and Num Lock are not
 /// shortcuts, and with either on `state` is never empty.
 fn has_shortcut_modifier(state: gdk::ModifierType) -> bool {
@@ -396,7 +399,13 @@ impl Window {
         });
 
         if *self.shown_entries.borrow() != state.entries {
-            self.rebuild_entries(&state.entries);
+            self.rebuild_entries(
+                &state.entries,
+                state
+                    .account
+                    .as_ref()
+                    .map(|account| account.server.as_str()),
+            );
             *self.shown_entries.borrow_mut() = state.entries.clone();
         }
         for (id, label) in self.hours.borrow().iter() {
@@ -434,7 +443,7 @@ impl Window {
             .is_ok_and(|field| !field.text().is_empty())
     }
 
-    fn rebuild_entries(&self, entries: &[TrackedEntry]) {
+    fn rebuild_entries(&self, entries: &[TrackedEntry], server: Option<&str>) {
         // Rebuilding drops the row that had the keyboard, which would send it back
         // to the top of the window in the middle of a run of arrow presses. It goes
         // back to the same entry, wherever a sync has moved it; to the same place
@@ -457,16 +466,38 @@ impl Window {
             // Beside the duration, as on the Mac, so the text of every row starts
             // at the same place.
             if entry.is_pending {
-                // A local change Harvest has not acknowledged yet.
+                // A local change Kimai has not acknowledged yet.
                 let waiting = gtk::Image::from_icon_name("emblem-synchronizing-symbolic");
                 waiting.set_tooltip_text(Some("Waiting to sync"));
                 waiting.add_css_class("dim-label");
                 row.add_suffix(&waiting);
             }
+            if let Some(warning) = entry.warning() {
+                // A button, because the fix is to open the entry in Kimai.
+                let fix = gtk::Button::from_icon_name("dialog-warning-symbolic");
+                fix.add_css_class("flat");
+                fix.add_css_class("warning");
+                fix.set_valign(gtk::Align::Center);
+                match server.and_then(|server| entry.fix_address(server)) {
+                    Some(_) => {
+                        fix.set_tooltip_text(Some(&fix_tooltip(warning)));
+                        let actions = self.actions.clone();
+                        let warned = entry.clone();
+                        fix.connect_clicked(move |_| {
+                            let _ = actions.try_send(Action::FixInKimai(warned.clone()));
+                        });
+                    }
+                    None => {
+                        fix.set_tooltip_text(Some(&format!("{warning}. Not yet sent to Kimai")));
+                        fix.set_sensitive(false);
+                    }
+                }
+                row.add_suffix(&fix);
+            }
             if entry.is_locked {
-                // Approved or invoiced in Harvest: it can be looked at, not changed.
+                // Invoiced in Kimai: it can be looked at, not changed.
                 let lock = gtk::Image::from_icon_name("changes-prevent-symbolic");
-                lock.set_tooltip_text(Some("Approved or invoiced — Harvest won’t accept changes"));
+                lock.set_tooltip_text(Some("Invoiced — Kimai won’t accept changes"));
                 lock.add_css_class("dim-label");
                 row.add_suffix(&lock);
             }
@@ -629,6 +660,20 @@ pub fn hours_format(snapshot: &TrackerSnapshot) -> HoursFormat {
 
 /// The project and its client on the first line, and the notes beneath:
 /// "123 Industries · Online Store\nCheckout flow".
+/// The tooltip of a row's warning mark when its run can be fixed in Kimai.
+fn fix_tooltip(warning: &str) -> String {
+    format!("{warning}. Fix in Kimai…")
+}
+
+/// Opens `address` in the user's browser.
+pub fn open_address(parent: &impl IsA<gtk::Window>, address: &str) {
+    gtk::UriLauncher::new(address).launch(Some(parent), gio::Cancellable::NONE, |result| {
+        if let Err(error) = result {
+            log::warn!("could not open the address: {error}");
+        }
+    });
+}
+
 fn subtitle(entry: &TrackedEntry) -> String {
     let mut subtitle = entry.target().project_label();
     if let Some(notes) = entry
@@ -661,9 +706,9 @@ pub fn status_words(status: &SyncStatus, now: jiff::Timestamp) -> String {
 /// The sentence the Mac's panel gives when there is no token.
 pub const NEEDS_TOKEN: &str = "Sheaves needs a personal access token before it can track anything.";
 
-/// Shown where the project list would be when Harvest has sent none.
+/// Shown where the project list would be when Kimai has sent none.
 pub fn no_projects_label() -> gtk::Label {
-    let label = gtk::Label::new(Some("No projects yet — sync with Harvest."));
+    let label = gtk::Label::new(Some("No projects yet — sync with Kimai."));
     label.add_css_class("dim-label");
     label.set_visible(false);
     label
@@ -706,11 +751,11 @@ impl SyncFooter {
         });
         self.label
             .set_label(&status_words(&status, snapshot.state.now));
-        // As on the Mac: why Harvest is unreachable, or what offline means.
+        // As on the Mac: why Kimai is unreachable, or what offline means.
         self.widget
             .set_tooltip_text(Some(&match &snapshot.state.connection {
                 Connection::Offline { reason } => reason.clone(),
-                _ => "Sheaves keeps working offline and sends changes when Harvest is reachable."
+                _ => "Sheaves keeps working offline and sends changes when Kimai is reachable."
                     .to_string(),
             }));
     }
@@ -788,7 +833,26 @@ mod tests {
             runs: vec![EntryId::Server(1)],
             overlaps: false,
             ran_over_a_day: false,
+            run_to_fix: None,
         }
+    }
+
+    #[test]
+    fn a_warned_row_offers_the_fix_only_once_sent() {
+        let mut warned = entry(false, false);
+        warned.overlaps = true;
+        warned.run_to_fix = Some(EntryId::Server(1));
+        assert_eq!(warned.warning(), Some("Overlaps another timer"));
+        assert_eq!(
+            fix_tooltip(warned.warning().unwrap()),
+            "Overlaps another timer. Fix in Kimai…"
+        );
+        assert_eq!(
+            warned.fix_address("https://kimai.example").as_deref(),
+            Some("https://kimai.example/en/timesheet/1/edit")
+        );
+        warned.run_to_fix = Some(EntryId::Local(Default::default()));
+        assert_eq!(warned.fix_address("https://kimai.example"), None);
     }
 
     #[test]

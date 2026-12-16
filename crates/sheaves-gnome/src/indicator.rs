@@ -92,7 +92,7 @@ impl Look {
     /// The look for `activity`. The icon alone carries the state, as the Mac's
     /// does, so a top bar that drops the label loses nothing but the detail: a
     /// stop button while a timer runs, a play button while one can be resumed.
-    /// Stop rather than pause, as Harvest says and the rest of Sheaves shows.
+    /// Stop rather than pause, as the rest of Sheaves shows.
     pub fn of(activity: &Activity, format: HoursFormat, now: Timestamp) -> Self {
         match activity {
             Activity::Idle => Look {
@@ -635,6 +635,7 @@ mod tests {
             runs: vec![EntryId::Server(1)],
             overlaps: false,
             ran_over_a_day: false,
+            run_to_fix: None,
         }
     }
 

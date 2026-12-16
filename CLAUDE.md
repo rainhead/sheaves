@@ -1,9 +1,11 @@
 # Working on Sheaves
 
-A macOS menu bar client for the Harvest time-tracking API. `crates/sheaves-core`,
-in Rust, holds everything but the views, so the GNOME app the port plans can share
-it; `Packages/SheavesCore` is that core as Swift sees it, and `Apps/Mac` is the
-AppKit and SwiftUI shell.
+A time tracker for the Mac's menu bar and GNOME's top bar, which keeps its time in a
+self-hosted Kimai server. `crates/sheaves-core`, in Rust, holds everything but the
+views, so both apps share it; `Packages/SheavesCore` is that core as Swift sees it,
+`Apps/Mac` is the AppKit and SwiftUI shell, and `crates/sheaves-gnome` is the GNOME
+app. The server needs the Sheaves plugin, which is PHP, in
+`deploy/kimai/plugins/SheavesBundle`.
 
 ## Commands
 
@@ -20,7 +22,7 @@ The steps it runs, and the rest:
 ```sh
 Scripts/build-xcframework.sh                       # after changing anything in crates/
 xcodegen generate                                  # after adding or removing ANY file
-cargo test                                         # core logic
+cargo test                                         # core logic, against a Kimai held in memory
 swift test --package-path Packages/SheavesCore     # bindings, Keychain, formatting
 xcodebuild -project Sheaves.xcodeproj -scheme Sheaves \
   -destination 'platform=macOS' test               # app logic
@@ -39,12 +41,25 @@ SHEAVES_RENDER=docs/images cargo run -p sheaves-gnome   # the window, from the d
 deploy/kimai/kimai up                              # the Kimai server; see its README
 ```
 
+The contract tests run the core against a real Kimai with the plugin, and the PHP
+is only exercised there. Run them before every Kimai upgrade and after any change
+to the plugin, against a test server and a test user's token kept in a file:
+
+```sh
+SHEAVES_CONTRACT_SERVER=http://127.0.0.1:8020 \
+SHEAVES_CONTRACT_TOKEN_FILE=<file holding the token> \
+  cargo test -p sheaves-core --test contract
+```
+
+They make their entries on a random day in 2001, delete them afterwards, and
+refuse to run while the account has a running timer.
+
 Over SSH, launch into the logged-in session with `XDG_RUNTIME_DIR=/run/user/$(id -u)
 WAYLAND_DISPLAY=wayland-0 DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus`.
 
 Signing lives in `Config/Local.xcconfig` (git-ignored, see the example beside it).
 
-Sheaves is moving from Harvest to a Kimai server on Hostess, in phases;
+Sheaves moved from Harvest to a Kimai server on Hostess, in phases;
 `docs/kimai-port.md` is the plan and records what each phase decided. The port to
 GNOME ran the same way, and `docs/gnome-port.md` records it.
 
@@ -141,11 +156,14 @@ nothing. They are listed with their symptom, because that is how you will meet t
 ## Conventions
 
 - Anything a person reads goes through a locale-aware format style, never
-  `String(format:)`. The sole exception is a `CalendarDate`'s ISO text, which is the
-  wire format Harvest parses and must stay ASCII. Formatting lives in the shells;
-  the core hands them numbers, `CalendarDate`s and `BudgetFigure`s.
+  `String(format:)`. The sole exception is a `CalendarDate`'s ISO text, which is for
+  files and logs and must stay ASCII. Formatting lives in the shells; the core hands
+  them numbers, `CalendarDate`s and `BudgetFigure`s.
 - Rules live in the core. A Swift extension in `Packages/SheavesCore` may rename a
   core method or format its result, never decide anything.
-- Days are `CalendarDate`, never `Date`. Harvest's `spent_date` has no time zone.
+- Days are `CalendarDate`, never `Date`. Kimai stores each run as a start and an end,
+  sent as UTC instants with a `Z`; a run belongs to the day it began, in the
+  user's own time zone (`Account.time_zone`), so turning an instant
+  into a day always names a zone.
 - Mutations that affect elapsed time must carry the time the user acted. See the
   README's sync section for why.

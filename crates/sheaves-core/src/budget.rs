@@ -6,8 +6,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 ///
 /// Kimai gives a project a time budget, a money budget, or both, and Sheaves shows
 /// the time budget when there are both: so only `Project` (hours) and
-/// `ProjectCost` (money) are made now. The others are the rest of Harvest's
-/// `budget_by`, which the shells still name until phase 5 of the move to Kimai.
+/// `ProjectCost` (money) are made now. The others are left from Harvest's
+/// `budget_by`, which the shells still name; nothing builds them from Kimai.
 /// The distinction that matters is hours against money: it decides how the
 /// figures are formatted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, uniffi::Enum)]

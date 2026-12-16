@@ -59,6 +59,18 @@ impl TrackedEntry {
     pub fn timer_target(&self) -> TimerTarget {
         self.target()
     }
+
+    /// Which problem the row has, as a tooltip says it; `None` for a sound row.
+    pub fn warning_text(&self) -> Option<String> {
+        self.warning().map(str::to_string)
+    }
+
+    /// Where to fix the row in Kimai's web pages: the edit form of the run to
+    /// fix, on the server the user signed in to. `None` when the row needs no fix
+    /// or the run hasn't reached Kimai yet.
+    pub fn fix_in_kimai_address(&self, server: String) -> Option<String> {
+        self.fix_address(&server)
+    }
 }
 
 #[uniffi::export]
@@ -189,7 +201,7 @@ impl TrackerState {
 
 #[uniffi::export]
 impl CalendarDate {
-    /// The ISO 8601 text Harvest reads, such as `2026-08-29`.
+    /// The ISO 8601 date text, such as `2026-08-29`.
     pub fn iso(&self) -> String {
         self.to_string()
     }
@@ -373,7 +385,7 @@ fn swift_core_notice(unsent: usize) -> Option<String> {
         };
         let count = if unsent == 1 { "1 ".to_string() } else { String::new() };
         format!(
-            "{count}{changes} made in an earlier version of Sheaves {were} never sent to Harvest. Open that version until it syncs, then come back to this one."
+            "{count}{changes} made in an earlier version of Sheaves {were} never sent. Open that version until it syncs, then come back to this one."
         )
     })
 }

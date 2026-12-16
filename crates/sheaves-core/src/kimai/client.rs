@@ -215,8 +215,7 @@ const MAX_RETRY_WAIT: f64 = 60.0;
 
 /// A typed client for Kimai's JSON API.
 ///
-/// Like the Harvest client, it retries a request the server answered with 429 or a
-/// 5xx, after a wait that grows with each attempt; it never retries a POST that got
+/// It retries a request the server answered with 429 or a 5xx, after a wait that grows with each attempt; it never retries a POST that got
 /// a 5xx, because the server may have saved the entry before failing.
 pub struct KimaiClient {
     transport: Arc<dyn Transport>,

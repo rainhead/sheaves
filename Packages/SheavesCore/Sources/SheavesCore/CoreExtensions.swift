@@ -19,6 +19,15 @@ public extension TrackedEntry {
     }
 
     var target: TimerTarget { timerTarget() }
+
+    /// What is wrong with the row, worded by the core, or nil for a sound row.
+    var warning: String? { warningText() }
+
+    /// Where Kimai's web pages edit the run to fix, on the server the user signed
+    /// in to. Nil when the row needs no fix or the run has not reached Kimai.
+    func fixInKimaiURL(server: String) -> URL? {
+        fixInKimaiAddress(server: server).flatMap { URL(string: $0) }
+    }
 }
 
 public extension EntryId {
@@ -69,7 +78,7 @@ public extension Absence {
 }
 
 extension CalendarDate: CustomStringConvertible, Comparable {
-    /// The ISO 8601 text Harvest reads. Not locale-aware, deliberately.
+    /// The ISO 8601 date text, such as `2026-08-29`. Not locale-aware, deliberately: it is for files and logs, never for a person.
     public var description: String { iso() }
 
     public static func < (lhs: CalendarDate, rhs: CalendarDate) -> Bool {

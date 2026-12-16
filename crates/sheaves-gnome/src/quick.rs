@@ -102,7 +102,7 @@ impl QuickEntry {
         // Before there is a token, as the Mac's panel has it: what is wrong and
         // the way to fix it, in place of the projects.
         let connect = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        let prompt = gtk::Label::new(Some("Connect to Harvest"));
+        let prompt = gtk::Label::new(Some("Connect to Kimai"));
         prompt.add_css_class("heading");
         let reason = gtk::Label::new(Some(window::NEEDS_TOKEN));
         reason.add_css_class("caption");
@@ -231,7 +231,7 @@ impl QuickEntry {
 
     /// Opens fresh, since the window is kept between uses: nothing typed, the top
     /// project chosen and in view, and the cursor in the search field. It also
-    /// looks at Harvest, as the Mac's panel does.
+    /// looks at Kimai, as the Mac's panel does.
     /// Raises the window, with `activation` when the launch that asked carried
     /// GNOME's token, without which GNOME holds the window back.
     pub fn present_with(&self, activation: Option<&str>) {

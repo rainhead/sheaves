@@ -3,7 +3,7 @@
 //!
 //! Kimai keeps each run of a timer as its own entry, with a start and an end. The
 //! day view shows rows instead: the day's runs on one project and task with one
-//! note, added up, as Harvest showed a day's entry. A [`Run`] is one Kimai entry
+//! note, added up, as the time tracker this one replaced showed a day's entry. A [`Run`] is one Kimai entry
 //! as the tracker holds it; a [`TrackedEntry`] is a row, built from runs by
 //! [`rows`]. The queue and presence deal in runs; the apps in rows.
 
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::calendar_date::CalendarDate;
+use crate::kimai::server_key;
 use crate::models::{Reference, hours_between, seconds_between};
 
 /// An entry's identity: the server's id, or one minted here for an entry started
@@ -128,6 +129,11 @@ pub struct TrackedEntry {
     /// One of its runs is longer than a day: most likely a timer left running.
     #[serde(default)]
     pub ran_over_a_day: bool,
+    /// The run to fix first when the row overlaps or ran over a day: the first of
+    /// its runs, in begin order, that overlaps another timer run or is longer than
+    /// a day. `None` when nothing is wrong with the row.
+    #[serde(default)]
+    pub run_to_fix: Option<EntryId>,
 }
 
 impl TrackedEntry {
@@ -146,6 +152,28 @@ impl TrackedEntry {
             task: self.task.clone(),
             client: self.client.clone(),
         }
+    }
+
+    /// What is wrong with the row, in words for a tooltip, or `None` when nothing
+    /// is. Both shells show it as it is.
+    pub fn warning(&self) -> Option<&'static str> {
+        match (self.overlaps, self.ran_over_a_day) {
+            (false, false) => None,
+            (true, false) => Some("Overlaps another timer"),
+            (false, true) => Some("Ran longer than a day"),
+            (true, true) => Some("Overlaps another timer and ran longer than a day"),
+        }
+    }
+
+    /// The address of the edit form, in Kimai's web pages, for the run to fix:
+    /// `{server}/en/timesheet/{id}/edit`. `server` is the address the user signed
+    /// in with. `None` when nothing needs fixing, or when the run has no Kimai id
+    /// yet because it hasn't been sent.
+    pub fn fix_address(&self, server: &str) -> Option<String> {
+        let id = self.run_to_fix?.server_id()?;
+        let server = server_key(server);
+        let server = server.strip_suffix("/api").unwrap_or(&server);
+        Some(format!("{server}/en/timesheet/{id}/edit"))
     }
 
     /// Whether `id` names this row: its own id or one of its runs'.
@@ -209,7 +237,11 @@ pub fn rows(runs: &[Run], context: &[Run], zone: &TimeZone, now: Timestamp) -> V
                 overlaps: members
                     .iter()
                     .any(|run| overlaps_another(run, &everything, now)),
-                ran_over_a_day: members.iter().any(|run| run.seconds(now) > 24.0 * 3600.0),
+                ran_over_a_day: members.iter().any(|run| ran_over_a_day(run, now)),
+                run_to_fix: members
+                    .iter()
+                    .find(|run| overlaps_another(run, &everything, now) || ran_over_a_day(run, now))
+                    .map(|run| run.id),
             }
         })
         .collect();
@@ -219,6 +251,10 @@ pub fn rows(runs: &[Run], context: &[Run], zone: &TimeZone, now: Timestamp) -> V
             .then(rhs.updated_at.cmp(&lhs.updated_at))
     });
     rows
+}
+
+fn ran_over_a_day(run: &Run, now: Timestamp) -> bool {
+    run.seconds(now) > 24.0 * 3600.0
 }
 
 /// Whether timer run `run` shares any time with another of `all`'s timer runs.
@@ -671,6 +707,82 @@ mod tests {
             let found = build(&[run(1, 0.0, 60.0), run(2, 30.0, 90.0)], &[], 120.0);
             assert_eq!(found.len(), 1);
             assert!(found[0].overlaps);
+        }
+
+        #[test]
+        fn a_row_with_nothing_wrong_has_no_run_to_fix() {
+            let found = build(&[run(1, 0.0, 60.0), run(2, 70.0, 90.0)], &[], 120.0);
+            assert_eq!(found[0].run_to_fix, None);
+            assert_eq!(found[0].fix_address("https://kimai.example"), None);
+        }
+
+        /// The first run in begin order that overlaps something, whatever order
+        /// the runs arrive in.
+        #[test]
+        fn the_run_to_fix_is_the_first_overlapping_one_in_begin_order() {
+            let found = build(
+                &[
+                    run(3, 80.0, 100.0),
+                    run(2, 30.0, 90.0),
+                    run(1, 0.0, 60.0),
+                    run(4, 110.0, 115.0),
+                ],
+                &[],
+                120.0,
+            );
+            assert_eq!(found[0].run_to_fix, Some(EntryId::Server(1)));
+        }
+
+        #[test]
+        fn a_run_over_a_day_is_the_one_to_fix_when_nothing_overlaps() {
+            let found = build(
+                &[run(1, 0.0, 10.0), run(2, 60.0, 26.0 * 60.0 + 60.0)],
+                &[],
+                30.0 * 60.0,
+            );
+            assert!(found[0].ran_over_a_day);
+            assert_eq!(found[0].run_to_fix, Some(EntryId::Server(2)));
+        }
+
+        #[test]
+        fn the_warning_says_which_problem() {
+            let overlapping = build(&[run(1, 0.0, 60.0), run(2, 30.0, 90.0)], &[], 120.0);
+            assert_eq!(overlapping[0].warning(), Some("Overlaps another timer"));
+            let long = build(&[run(1, 0.0, 26.0 * 60.0)], &[], 30.0 * 60.0);
+            assert_eq!(long[0].warning(), Some("Ran longer than a day"));
+            let both = build(
+                &[run(1, 0.0, 26.0 * 60.0), run(2, 60.0, 90.0)],
+                &[],
+                30.0 * 60.0,
+            );
+            assert_eq!(
+                both[0].warning(),
+                Some("Overlaps another timer and ran longer than a day")
+            );
+            assert_eq!(build(&[run(1, 0.0, 60.0)], &[], 120.0)[0].warning(), None);
+        }
+
+        #[test]
+        fn the_fix_address_is_the_edit_form_of_that_run() {
+            let found = build(&[run(7, 0.0, 60.0), run(9, 30.0, 90.0)], &[], 120.0);
+            assert_eq!(
+                found[0]
+                    .fix_address("https://kimai.example:8447/")
+                    .as_deref(),
+                Some("https://kimai.example:8447/en/timesheet/7/edit")
+            );
+        }
+
+        /// A run made offline has only a local id, so Kimai has no form for it.
+        #[test]
+        fn a_run_not_yet_sent_has_no_address() {
+            let local = Run {
+                id: EntryId::Local(Uuid::nil()),
+                ..run(1, 0.0, 60.0)
+            };
+            let found = build(&[local, run(2, 30.0, 90.0)], &[], 120.0);
+            assert_eq!(found[0].run_to_fix, Some(EntryId::Local(Uuid::nil())));
+            assert_eq!(found[0].fix_address("https://kimai.example"), None);
         }
     }
 

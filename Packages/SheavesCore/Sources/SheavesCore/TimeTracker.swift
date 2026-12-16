@@ -23,14 +23,14 @@ public final class TimeTracker {
         didSet { core.setPowerProbe(probe: PowerBridge(read: powerState)) }
     }
 
-    /// A tracker on the real Harvest, keeping its files in Application Support and
+    /// A tracker on the real Kimai server, keeping its files in Application Support and
     /// its token in the Keychain.
     public convenience init(keychain: KeychainStore = KeychainStore()) {
         self.init(keychain: keychain, demo: false)
     }
 
     /// A tracker on the made-up account the documentation images are drawn from,
-    /// which touches neither Harvest nor any file the real app uses.
+    /// which touches neither Kimai nor any file the real app uses.
     public static func demo() -> TimeTracker {
         TimeTracker(
             keychain: KeychainStore(service: "com.rainhead.Sheaves.demo-\(UUID().uuidString)"),

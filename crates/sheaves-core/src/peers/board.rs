@@ -1,9 +1,10 @@
 //! When each machine saw the user, written as text onto the running entry.
 //!
 //! The text goes in the entry's hidden custom field `sheaves_presence`, which the
-//! server's Sheaves plugin defines. It was written for Harvest, whose only place
-//! for an app's text kept about 250 characters, and it stays as terse: a version, a base instant in whole minutes, then each machine's stretches
-//! as minute offsets from that base, every number in base 36. Seen at one machine
+//! server's Sheaves plugin defines. The text was designed for Harvest, whose only
+//! place for an app's text kept about 250 characters, and it stays as terse: a
+//! version, a base instant in whole minutes, then each machine's stretches as
+//! minute offsets from that base, every number in base 36. Seen at one machine
 //! from nine to ten and eleven to noon, and at another from ten to eleven:
 //!
 //! ```text
